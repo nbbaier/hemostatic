@@ -1,6 +1,6 @@
 +++
 title = "A site's files"
-description = "The five folders, the settings file, and where the finished site goes."
+description = "The four folders, the settings file, and where the finished site goes."
 group = "Learn"
 weight = 2
 +++
