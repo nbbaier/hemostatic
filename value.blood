@@ -1,0 +1,188 @@
+namespace hemostatic
+
+/// One value that a template can see.
+pub enum Val {
+    Nil,
+    Bool { v: bool },
+    Int { v: i64 },
+    Float { v: f64 },
+    Str { v: str },
+    /// Text that is already HTML, so it is printed without escaping.
+    Html { v: str },
+    List { items: Vec<Val> },
+    Dict { fields: Vec<Field> },
+    /// A page, by its number in `Engine.pages`, so that lists of pages stay cheap to copy.
+    Page { id: u64 },
+}
+
+pub struct Field { key: str, val: Val }
+
+pub fn text(s: str) -> Val { Val.Str { v: s.clone() } }
+
+pub fn field(key: str, move val: Val) -> Field { Field { key: key.clone(), val } }
+
+/// The value under `key`, if there is one.
+pub fn find_field(fields: [Field], key: str) -> Option<view Val> from { fields } {
+    for i in 0..fields.len {
+        if fields[i].key == key { return .Some(fields[i].val) }
+    }
+    .None
+}
+
+pub fn set_field(mut fields: Vec<Field>, key: str, move val: Val) {
+    let at: Option<u64> = .None
+    for i in 0..fields.len() {
+        if fields[i].key == key { at = .Some(i) }
+    }
+    if at is .Some(i) { fields[i].val = val } else { fields.push(field(key, move val)) }
+}
+
+pub fn str_of(fields: [Field], key: str) -> Option<str> {
+    match find_field(fields, key) {
+        .Some(v) => match v { .Str { v: s } => .Some(s.clone()), .Html { v: s } => .Some(s.clone()), _ => .None },
+        .None => .None,
+    }
+}
+
+pub fn bool_of(fields: [Field], key: str) -> Option<bool> {
+    match find_field(fields, key) {
+        .Some(v) => match v { .Bool { v: b } => .Some(b), _ => .None },
+        .None => .None,
+    }
+}
+
+pub fn int_of(fields: [Field], key: str) -> Option<i64> {
+    match find_field(fields, key) {
+        .Some(v) => match v { .Int { v: n } => .Some(n), _ => .None },
+        .None => .None,
+    }
+}
+
+/// The word used for a value's type in error messages.
+pub fn kind_name(v: Val) -> str {
+    match v {
+        .Nil => "nothing",
+        .Bool { .. } => "true/false",
+        .Int { .. } | .Float { .. } => "a number",
+        .Str { .. } | .Html { .. } => "text",
+        .List { .. } => "a list",
+        .Dict { .. } => "a table",
+        .Page { .. } => "a page",
+    }
+}
+
+pub fn truthy(v: Val) -> bool {
+    match v {
+        .Nil => false,
+        .Bool { v: b } => b,
+        .Int { v: n } => n != 0,
+        .Float { v: x } => x != 0.0,
+        .Str { v: s } => s.len() > 0,
+        .Html { v: s } => s.len() > 0,
+        .List { items } => items.len() > 0,
+        .Dict { fields } => fields.len() > 0,
+        .Page { .. } => true,
+    }
+}
+
+/// The plain text of a simple value; a list, table or page has none.
+pub fn plain(v: Val) -> Option<str> {
+    match v {
+        .Nil => .Some(""),
+        .Bool { v: b } => .Some(if b { "true" } else { "false" }),
+        .Int { v: n } => .Some("$n"),
+        .Float { v: x } => .Some("$x"),
+        .Str { v: s } => .Some(s.clone()),
+        .Html { v: s } => .Some(s.clone()),
+        .List { .. } | .Dict { .. } | .Page { .. } => .None,
+    }
+}
+
+/// Orders two values: numbers by size, everything else by its text. Missing values come last.
+pub fn compare(a: Val, b: Val) -> std.Ordering {
+    let na = number(a)
+    let nb = number(b)
+    if na is .Some(x) && nb is .Some(y) {
+        return if x < y { .Less } else if x > y { .Greater } else { .Equal }
+    }
+    let ea = a is .Nil
+    let eb = b is .Nil
+    if ea || eb { return if ea && eb { .Equal } else if ea { .Greater } else { .Less } }
+    std.text.cmp(plain(a) ?? "", plain(b) ?? "")
+}
+
+pub fn number(v: Val) -> Option<f64> {
+    match v {
+        .Int { v: n } => .Some(n.to_f64()),
+        .Float { v: x } => .Some(x),
+        _ => .None,
+    }
+}
+
+pub fn same(a: Val, b: Val) -> bool {
+    match (a, b) {
+        (.Nil, .Nil) => true,
+        (.Bool { v: x }, .Bool { v: y }) => x == y,
+        (.Page { id: x }, .Page { id: y }) => x == y,
+        (.List { items: x }, .List { items: y }) => {
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() { if !same(x[i], y[i]) { return false } }
+            true
+        },
+        _ => {
+            let na = number(a)
+            let nb = number(b)
+            if na is .Some(x) && nb is .Some(y) { return x == y }
+            if na is .Some(_) || nb is .Some(_) || a is .Nil || b is .Nil || a is .Bool { .. } || b is .Bool { .. } { return false }
+            let pa = plain(a)
+            let pb = plain(b)
+            if pa is .Some(x) && pb is .Some(y) { x == y } else { false }
+        },
+    }
+}
+
+/// Appends `v` as JSON, for `<script>` blocks: `<` is written as an escape so it can't end one.
+pub fn push_json(mut out: str, v: Val, pages: [Val]) {
+    match v {
+        .Nil => out.push("null"),
+        .Bool { v: b } => out.push(if b { "true" } else { "false" }),
+        .Int { v: n } => out.push("$n"),
+        .Float { v: x } => out.push("$x"),
+        .Str { v: s } => push_json_str(mut out, s),
+        .Html { v: s } => push_json_str(mut out, s),
+        .List { items } => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                push_json(mut out, items[i], pages)
+            }
+            out.push("]")
+        },
+        .Dict { fields } => {
+            out.push("{")
+            for i in 0..fields.len() {
+                if i > 0 { out.push(",") }
+                push_json_str(mut out, fields[i].key)
+                out.push(":")
+                push_json(mut out, fields[i].val, pages)
+            }
+            out.push("}")
+        },
+        .Page { id } => {
+            // Only the address and title: pages point at each other, and would never end.
+            out.push("{")
+            if pages[id] is .Dict { fields } {
+                out.push("\"title\":")
+                push_json_str(mut out, str_of(fields, "title") ?? "")
+                out.push(",\"url\":")
+                push_json_str(mut out, str_of(fields, "url") ?? "")
+            }
+            out.push("}")
+        },
+    }
+}
+
+priv fn push_json_str(mut out: str, s: str) {
+    let enc = std.json.encode(s)
+    out.push(enc.replace("<", "\\u003c"))
+}

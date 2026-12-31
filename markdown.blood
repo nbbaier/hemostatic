@@ -1,0 +1,103 @@
+namespace hemostatic
+
+/// Turns Markdown into HTML. The site's author writes it, so HTML inside it is kept.
+pub fn markdown_block(src: str) -> str {
+    md.to_html_with(src, md.Options { unsafe_html: true })
+}
+
+/// Markdown for part of a line: like `markdown_block`, without the `<p>` around it.
+pub fn markdown_inline(src: str) -> str {
+    let out = markdown_block(src.trim()).trim()
+    if out.starts_with("<p>") && out.ends_with("</p>") && std.text.count(out, "<p>") == 1 {
+        out[3..out.len() - 4].clone()
+    } else { out }
+}
+
+/// Finishes a page's HTML: colours code blocks, and points links and pictures that name a content
+/// file at where it ends up. `resolve` gives that address, or "" when there is no such file.
+pub fn finish_html(src: str, highlight: bool, resolve: str -> str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < src.len() {
+        if src.byte(at) != '<' { at = at + 1; continue }
+        if highlight && std.text.matches_at(src, at, CODE) {
+            let name_at = at + CODE.len()
+            let name_end = std.text.find_byte_in(src, name_at, src.len(), '"')
+            let body = name_end + 2
+            let end: Option<u64> = try src.find_from("</code></pre>", name_end)
+            if end is .Some(stop) && body <= stop {
+                out.push(src[from..body])
+                push_code(mut out, html.decode_entities(src[body..stop].clone()), src[name_at..name_end].clone())
+                from = stop
+                at = stop
+                continue
+            }
+        }
+        let picture = std.text.matches_at(src, at, "<img ")
+        if picture || std.text.matches_at(src, at, "<a ") {
+            let close = std.text.find_byte_in(src, at, src.len(), '>')
+            let name = if picture { " src=\"" } else { " href=\"" }
+            if std.text.find_sub_in(src, at, close, name) is .Some(h) {
+                let a = h + name.len()
+                let z = std.text.find_byte_in(src, a, src.len(), '"')
+                let link: str = html.decode_entities(src[a..z].clone())
+                let hash = std.text.find_byte_in(link, 0, link.len(), '#')
+                let to = if hash > 0 { resolve(link[..hash].clone()) } else { "" }
+                if to.len() > 0 {
+                    out.push(src[from..a])
+                    push_escaped(mut out, to)
+                    push_escaped(mut out, link[hash..])
+                    from = z
+                }
+            }
+            at = close
+        }
+        at = at + 1
+    }
+    out.push(src[from..])
+    out
+}
+
+priv const CODE: str = "<pre><code class=\"language-"
+
+/// Appends `code` with a `<span class="hl-…">` around each token worth a colour.
+priv fn push_code(mut out: str, code: str, lang: str) {
+    let lexer = syntax.start(lang)
+    let rows = code.split("\n")
+    for i in 0..rows.len() {
+        if i > 0 { out.push("\n") }
+        let spans: Vec<syntax.Span> = []
+        let row: view str = rows[i]
+        syntax.lex_line(mut lexer, row, mut spans)
+        let from: u64 = 0
+        for s in spans {
+            if s.start > from { push_escaped(mut out, row[from..s.start]) }
+            let class = tone_class(s.tone)
+            if class.is_empty() { push_escaped(mut out, row[s.start..s.end]) } else {
+                out.push("<span class=\"hl-$class\">")
+                push_escaped(mut out, row[s.start..s.end])
+                out.push("</span>")
+            }
+            from = s.end
+        }
+        if from < row.len() { push_escaped(mut out, row[from..]) }
+    }
+}
+
+priv fn tone_class(t: syntax.Tone) -> str {
+    match t {
+        .Keyword => "keyword",
+        .StringLit => "string",
+        .Comment => "comment",
+        .Number => "number",
+        .Type => "type",
+        .Function => "function",
+        .Property => "property",
+        .Constant => "constant",
+        .Addition => "added",
+        .Deletion => "removed",
+        .Info => "info",
+        .Plain | .Space | .Parameter | .Variable | .Operator | .Punctuation => "",
+    }
+}

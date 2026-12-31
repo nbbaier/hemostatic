@@ -1,0 +1,136 @@
+namespace hemostatic
+
+/// A problem with one of the site's own files, for the person who wrote it.
+@derive(Show)
+pub struct SiteError { file: str, line: u64 = 0, msg: str }
+
+pub fn SiteError.format(e: SiteError) -> str {
+    if e.line > 0 { "${e.file}:${e.line}: ${e.msg}" } else { "${e.file}: ${e.msg}" }
+}
+
+pub fn from_toml(v: toml.Value) -> Val {
+    match v {
+        .Str { v: s } => Val.Str { v: s.clone() },
+        .Int { v: n } => Val.Int { v: n },
+        .Float { v: x } => Val.Float { v: x },
+        .Bool { v: b } => Val.Bool { v: b },
+        .DateTime { raw, .. } => Val.Str { v: raw.clone() },
+        .Array { items } => Val.List { items: [from_toml(x) for x in items] },
+        .Table { entries } => Val.Dict { fields: [Field { key: e.key.clone(), val: from_toml(e.value) } for e in entries] },
+    }
+}
+
+pub fn from_json(v: std.json.Value) -> Val {
+    match v {
+        .Null => Val.Nil,
+        .Bool { value } => Val.Bool { v: value },
+        .Number { value } => scalar_number(value.text) ?? Val.Str { v: value.text.clone() },
+        .Str { value } => Val.Str { v: value.clone() },
+        .List { items } => Val.List { items: [from_json(items[i]) for i in 0..items.len()] },
+        .Object { keys, values } => {
+            let fields: Vec<Field> = []
+            for i in 0..keys.len() { set_field(mut fields, keys[i], from_json(values[i])) }
+            Val.Dict { fields }
+        },
+    }
+}
+
+priv fn scalar_number(s: str) -> Option<Val> {
+    let whole: Option<i64> = try std.num.parse_i64(s)
+    if whole is .Some(n) { return .Some(Val.Int { v: n }) }
+    let real: Option<f64> = try std.num.parse_f64(s)
+    if real is .Some(x) { return .Some(Val.Float { v: x }) }
+    .None
+}
+
+priv fn from_yaml(doc: yaml.Doc, at: yaml.NodeId, depth: u64) -> Val {
+    if depth > 64 { return .Nil }
+    let id = doc.resolve(at) ?? at
+    match doc.kind(id) {
+        .Map => {
+            let fields: Vec<Field> = []
+            let i: u64 = 0
+            while i < doc.pair_count(id) {
+                let k = doc.at(id, i * 2)
+                let v = doc.at(id, i * 2 + 1)
+                if k is .Some(kid) && v is .Some(vid) {
+                    set_field(mut fields, doc.as_str(kid) ?? "", from_yaml(doc, vid, depth + 1))
+                }
+                i = i + 1
+            }
+            Val.Dict { fields }
+        },
+        .Seq => {
+            let items: Vec<Val> = []
+            for i in 0..doc.child_count(id) {
+                if doc.at(id, i) is .Some(x) { items.push(from_yaml(doc, x, depth + 1)) }
+            }
+            Val.List { items }
+        },
+        .Scalar => {
+            if doc.is_null(id) { return .Nil }
+            if doc.as_bool(id) is .Some(b) { return Val.Bool { v: b } }
+            if doc.as_i64(id) is .Some(n) { return Val.Int { v: n } }
+            if doc.as_f64(id) is .Some(x) { return Val.Float { v: x } }
+            Val.Str { v: doc.as_str(id) ?? "" }
+        },
+        .Doc | .Alias => .Nil,
+    }
+}
+
+pub fn parse_toml(file: str, src: str, first_line: u64) -> Val fails { SiteError } {
+    let v = try { toml.parse(src)? } catch {
+        toml.Error { line, msg, .. } => fail SiteError { file: file.clone(), line: line + first_line - 1, msg: msg.clone() },
+    }
+    from_toml(v)
+}
+
+pub fn parse_yaml(file: str, src: str) -> Val fails { SiteError } {
+    let doc = try { yaml.parse(src)? } catch {
+        e => fail SiteError { file: file.clone(), msg: "this isn't valid YAML (${e})" },
+    }
+    match doc.root_id() {
+        .Some(id) => {
+            let body = if doc.kind(id) is .Doc { doc.first_child(id) ?? id } else { id }
+            from_yaml(doc, body, 0)
+        },
+        .None => .Nil,
+    }
+}
+
+/// Reads a data file by its extension.
+pub fn parse_data(file: str, src: str) -> Val fails { SiteError } {
+    if file.ends_with(".toml") { return parse_toml(file, src, 1)? }
+    if file.ends_with(".json") {
+        let v = try { std.json.Value.parse(src)? } catch {
+            e => fail SiteError { file: file.clone(), msg: "this isn't valid JSON: ${e.format()}" },
+        }
+        return from_json(v)
+    }
+    parse_yaml(file, src)?
+}
+
+pub struct Source { fields: Vec<Field>, body: str }
+
+/// Splits a content file into its front matter (`+++` for TOML, `---` for YAML) and its body.
+pub fn split_front(file: str, raw: str) -> Source fails { SiteError } {
+    let src = raw.replace("\r\n", "\n")
+    let fence = if src.starts_with("+++\n") { "+++" } else if src.starts_with("---\n") { "---" } else { "" }
+    if fence.is_empty() { return Source { fields: [], body: src } }
+    let end = if src[4..].starts_with("$fence\n") || src[4..] == fence { 3u64 } else {
+        try { src.find_from("\n$fence\n", 3)? } catch { std.NotFound { .. } => {
+            if src.ends_with("\n$fence") { src.len() - 4 } else {
+                fail SiteError { file: file.clone(), line: 1, msg: "the front matter opened by $fence is never closed" }
+            }
+        } }
+    }
+    let head = if end < 4 { "" } else { src[4..end].clone() }
+    let from = std.num.min(end + 5, src.len())
+    let body = src[from..].clone()
+    let v = if fence == "+++" { parse_toml(file, head, 2)? } else { parse_yaml(file, head)? }
+    match move v {
+        .Dict { fields } => Source { fields, body },
+        .Nil => Source { fields: [], body },
+        _ => fail SiteError { file: file.clone(), line: 1, msg: "front matter must be a list of names and values" },
+    }
+}

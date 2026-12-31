@@ -1,0 +1,107 @@
+namespace hemostatic
+
+pub fn push_escaped(mut out: str, s: str) {
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let rep = match s.byte(i) {
+            '&' => "&amp;", '<' => "&lt;", '>' => "&gt;", '"' => "&quot;", '\'' => "&#39;",
+            _ => "",
+        }
+        if rep.len() > 0 {
+            out.push(s[from..i])
+            out.push(rep)
+            from = i + 1
+        }
+    }
+    out.push(s[from..])
+}
+
+pub fn escaped(s: str) -> str {
+    let out = ""
+    push_escaped(mut out, s)
+    out
+}
+
+/// A name that is safe in an address: lower case, with every run of punctuation turned into `-`.
+pub fn slugify(s: str) -> str {
+    let low = s.lower()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let gap = false
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        if std.text.is_ascii_alnum(b) || b >= 128 || b == '_' {
+            if gap && out.len() > 0 { out.push_byte('-') }
+            gap = false
+            out.push_byte(b)
+        } else if b != '\'' {
+            gap = true
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The text of `s` without its HTML tags.
+pub fn strip_tags(s: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        if s.byte(at) == '<' {
+            out.push(s[from..at])
+            while at < s.len() && s.byte(at) != '>' { at = at + 1 }
+            from = std.num.min(at + 1, s.len())
+        }
+        at = at + 1
+    }
+    out.push(s[from..])
+    out
+}
+
+pub fn count_words(s: str) -> u64 {
+    let n: u64 = 0
+    let inside = false
+    for i in 0..s.len() {
+        let gap = std.text.is_ascii_space(s.byte(i))
+        if !gap && !inside { n = n + 1 }
+        inside = !gap
+    }
+    n
+}
+
+/// Reads `2026-01-31`, optionally followed by a time. The time zone, if any, is not used.
+pub fn parse_when(s: str) -> Option<std.time.DateTime> {
+    if s.len() < 10 || !s.is_char_boundary(10) { return .None }
+    let day: Option<std.time.Date> = try std.time.parse_date(s[0..10])
+    let .Some(date) = day else { return .None }
+    let h: u64 = 0
+    let m: u64 = 0
+    let sec: u64 = 0
+    if s.len() >= 16 {
+        h = two(s, 11) ?? 99
+        m = two(s, 14) ?? 99
+        if s.len() >= 19 && s.byte(16) == ':' { sec = two(s, 17) ?? 99 }
+    } else if s.len() > 10 { return .None }
+    if h > 23 || m > 59 || sec > 59 { return .None }
+    .Some(std.time.DateTime { date, time: std.time.TimeOfDay { hour: std.time.Hour(h.to_u8()), minute: std.time.Minute(m.to_u8()), second: std.time.Second(sec.to_u8()), nano: 0u32 } })
+}
+
+priv fn two(s: str, at: u64) -> Option<u64> {
+    if at + 2 > s.len() { return .None }
+    let a = s.byte(at)
+    let b = s.byte(at + 1)
+    if !std.text.is_ascii_digit(a) || !std.text.is_ascii_digit(b) { return .None }
+    .Some((a - '0').to_u64() * 10 + (b - '0').to_u64())
+}
+
+/// An RFC 3339 stamp for feeds. A date with no time zone is taken as UTC.
+pub fn stamp(s: str) -> Option<str> {
+    let .Some(dt) = parse_when(s) else { return .None }
+    let zone = "Z"
+    if s.len() > 19 {
+        let rest = s[19..].clone()
+        for i in 0..rest.len() {
+            if rest.byte(i) == '+' || rest.byte(i) == '-' { zone = rest[i..].clone(); break }
+        }
+    }
+    .Some("${std.time.format_civil(dt, "%Y-%m-%dT%H:%M:%S")}$zone")
+}

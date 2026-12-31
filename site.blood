@@ -1,0 +1,355 @@
+namespace hemostatic
+
+pub enum Payload { Text { s: str }, Copy { from: str } }
+
+/// One file of the finished site.
+pub struct Output { path: str, payload: Payload }
+
+pub struct Options {
+    root: str = ".",
+    drafts: bool = false,
+    /// Used by `hemo serve` in place of the site's own `base_url`.
+    base_url: Option<str> = .None,
+}
+
+pub struct Site { outputs: Vec<Output>, out_dir: str, origin: str, base: str, pages: u64, drafts_left_out: u64 }
+
+/// A content file on its way to becoming a page.
+priv struct Draft {
+    file: str,
+    fields: Vec<Field>,
+    body: str,
+    section: str,
+    is_index: bool,
+    render: bool,
+    url: str,
+    /// Where its page is written, inside the output folder.
+    path: str,
+}
+
+/// Every file under `dir`, as sorted paths relative to it. A missing folder has none.
+pub fn walk(dir: str, hidden: bool) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    if !std.sys.Fs.exists(dir)? { return out }
+    let todo: Vec<str> = [""]
+    let depth: u64 = 0
+    while todo.len() > 0 {
+        depth = depth + 1
+        if depth > 100000 { break }
+        let at = todo.pop() ?? ""
+        for e in std.sys.Fs.list(if at.is_empty() { dir.clone() } else { "$dir/$at" })? {
+            if e.name == ".DS_Store" || (!hidden && e.name.starts_with(".")) { continue }
+            let rel = if at.is_empty() { e.name.clone() } else { "$at/${e.name}" }
+            let kind = if e.kind is .Symlink { std.sys.Fs.stat("$dir/$rel")?.kind } else { e.kind }
+            // A linked folder could lead back here, so only linked files are followed.
+            if kind is .File { out.push(rel) } else if kind is .Dir && !(e.kind is .Symlink) { todo.push(rel) }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn read_file(root: str, rel: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, SiteError } {
+    try { std.sys.Fs.read_text("$root/$rel")? } catch {
+        std.Malformed { .. } => fail SiteError { file: rel.clone(), msg: "this file isn't UTF-8 text" },
+        _ => ?,
+    }
+}
+
+/// Reads a whole site and works out every file it is made of, without writing anything.
+pub fn load_site(opts: Options) -> Site needs { std.sys.Fs } fails { std.sys.IoError, SiteError } {
+    let root = opts.root.clone()
+    let conf_name = "hemostatic.toml"
+    if !std.sys.Fs.exists("$root/$conf_name")? {
+        fail SiteError { file: "$root/$conf_name", msg: "there is no site here (run `hemo init` to start one)" }
+    }
+    let conf: Vec<Field> = match parse_toml(conf_name, read_file(root, conf_name)?, 1)? { .Dict { fields } => fields, _ => [] }
+    let base_url = opts.base_url.clone() ?? (str_of(conf, "base_url") ?? "")
+    while base_url.ends_with("/") { base_url = base_url[..base_url.len() - 1].clone() }
+    if base_url.len() > 0 && !base_url.starts_with("http://") && !base_url.starts_with("https://") {
+        fail SiteError { file: conf_name, msg: "base_url must start with https:// or http://" }
+    }
+    let host_from: u64 = if base_url.starts_with("https://") { 8 } else if base_url.is_empty() { 0 } else { 7 }
+    let slash = std.text.find_byte_in(base_url, host_from, base_url.len(), '/')
+    let eng = Engine { templates: Map.new(), pages: [], globals: [], origin: base_url[..slash].clone(), base: base_url[slash..].clone() }
+    set_field(mut conf, "base_url", Val.Str { v: base_url.clone() })
+    let out_dir = str_of(conf, "output") ?? "public"
+    check_output(conf_name, root, out_dir)?
+
+    for f in walk("$root/templates", false)? {
+        let t = parse_template("templates/$f", read_file(root, "templates/$f")?)?
+        eng.templates.insert(f.clone(), move t)
+    }
+
+    let data: Vec<Field> = []
+    for f in walk("$root/data", false)? {
+        if !(f.ends_with(".toml") || f.ends_with(".json") || f.ends_with(".yaml") || f.ends_with(".yml")) { continue }
+        let key = std.path.with_extension(f, "") ?? f.clone()
+        while key.ends_with(".") { key = key[..key.len() - 1].clone() }
+        if find_field(data, key) is .Some(_) { fail SiteError { file: "data/$f", msg: "there are two data files called `$key`" } }
+        let v = parse_data("data/$f", read_file(root, "data/$f")?)?
+        data.push(field(key, move v))
+    }
+
+    let drafts: Vec<Draft> = []
+    let left_out: u64 = 0
+    for f in walk("$root/content", false)? {
+        if !f.ends_with(".md") { continue }
+        let d = read_page(f, read_file(root, "content/$f")?, eng.base)?
+        if (bool_of(d.fields, "draft") ?? false) && !opts.drafts { left_out = left_out + 1 } else { drafts.push(d) }
+    }
+    sort_pages(mut drafts)
+    let outputs: Vec<Output> = []
+    let urls: Map<str, str> = Map.new()
+    for f in walk("$root/content", false)? {
+        // Pictures and the like can sit next to the page that uses them.
+        if f.ends_with(".md") { continue }
+        outputs.push(Output { path: f.clone(), payload: Payload.Copy { from: "$root/content/$f" } })
+        urls.insert(f.clone(), "${eng.base}/$f")
+    }
+    for d in drafts { if d.render { urls.insert(d.file.clone(), d.url.clone()) } }
+    build_pages(mut eng, move drafts, urls, bool_of(conf, "highlight") ?? true)
+    for f in walk("$root/static", true)? {
+        outputs.push(Output { path: f.clone(), payload: Payload.Copy { from: "$root/static/$f" } })
+    }
+
+    let shown: Vec<Val> = []
+    let sections: Vec<Field> = []
+    let tags: Vec<Field> = []
+    for i in 0..eng.pages.len() {
+        let .Dict { fields: p } = eng.pages[i] else { continue }
+        let sec = str_of(p, "section") ?? ""
+        let index = bool_of(p, "is_index") ?? false
+        let on = bool_of(p, "render") ?? true
+        if on { shown.push(Val.Page { id: i }) }
+        if !index { push_into(mut sections, sec, Val.Page { id: i }) }
+        if on && find_field(p, "tags") is .Some(v) {
+            if v is .List { items } { for t in items { push_into(mut tags, plain(t) ?? "", Val.Page { id: i }) } }
+        }
+    }
+    let has_tag_pages = eng.templates.contains("tag.html")
+    let tag_vals: Vec<Val> = []
+    for t in tags {
+        let slug = slugify(t.key)
+        tag_vals.push(Val.Dict { fields: [
+            field("name", text(t.key)), field("slug", text(slug)),
+            field("url", text(if has_tag_pages { "${eng.base}/tags/$slug/" } else { "" })),
+            field("pages", t.val.clone()),
+        ] })
+    }
+    let site = conf.clone()
+    set_field(mut site, "pages", Val.List { items: shown.clone() })
+    set_field(mut site, "sections", Val.Dict { fields: sections })
+    set_field(mut site, "tags", Val.List { items: tag_vals.clone() })
+    eng.globals = [field("site", Val.Dict { fields: site }), field("data", Val.Dict { fields: data })]
+
+    for v in shown {
+        let .Page { id } = v else { continue }
+        let .Dict { fields: p } = eng.pages[id] else { continue }
+        let name = pick_template(eng, p)?
+        let s = render(eng, name, [field("page", Val.Page { id })])?
+        outputs.push(Output { path: str_of(p, "path") ?? "", payload: Payload.Text { s } })
+    }
+    let title = str_of(conf, "title") ?? ""
+    if has_tag_pages {
+        for t in tag_vals {
+            let slug = plain(attr(eng, t, "slug")) ?? ""
+            let name = plain(attr(eng, t, "name")) ?? ""
+            let page = made_up("$name", "${eng.base}/tags/$slug/", eng.origin)
+            let s = render(eng, "tag.html", [field("page", move page), field("tag", t.clone())])?
+            outputs.push(Output { path: "tags/$slug/index.html", payload: Payload.Text { s } })
+        }
+    }
+    if eng.templates.contains("404.html") {
+        let s = render(eng, "404.html", [field("page", made_up("Page not found", "${eng.base}/404.html", eng.origin))])?
+        outputs.push(Output { path: "404.html", payload: Payload.Text { s } })
+    }
+    if !eng.origin.is_empty() {
+        if bool_of(conf, "sitemap") ?? true {
+            outputs.push(Output { path: "sitemap.xml", payload: Payload.Text { s: sitemap(eng, shown) } })
+        }
+        if bool_of(conf, "feed") ?? true {
+            if feed(eng, shown, title, str_of(conf, "author") ?? title) is .Some(s) {
+                outputs.push(Output { path: "feed.xml", payload: Payload.Text { s } })
+            }
+        }
+    }
+    let seen: Map<str, u64> = Map.new()
+    for i in 0..outputs.len() {
+        // Two names that differ only in case are one file on a Mac.
+        let key = outputs[i].path.lower()
+        if seen.contains(key) {
+            fail SiteError { file: "$out_dir/${outputs[i].path}", msg: "two parts of the site would both write this file" }
+        }
+        seen.insert(key, i)
+    }
+    Site { outputs, out_dir: std.path.normalize(std.path.join(root, out_dir)), origin: eng.origin.clone(), base: eng.base.clone(), pages: shown.len(), drafts_left_out: left_out }
+}
+
+/// Refuses an output folder that would mix the finished site with its sources.
+priv fn check_output(conf: str, root: str, out: str) fails { SiteError } {
+    let rel = std.path.normalize(out)
+    let bad = rel == "." || rel.is_empty()
+    for d in ["content", "templates", "static", "data"] {
+        if rel == d || rel.starts_with("$d/") { bad = true }
+    }
+    if bad { fail SiteError { file: conf.clone(), msg: "output can't be `$out`: the finished site needs a folder of its own, or one outside this folder" } }
+}
+
+priv fn push_into(mut groups: Vec<Field>, key: str, move v: Val) {
+    for i in 0..groups.len() {
+        if groups[i].key == key {
+            if groups[i].val is .List { items } {
+                let more = items.clone()
+                more.push(v)
+                groups[i].val = Val.List { items: more }
+            }
+            return
+        }
+    }
+    groups.push(field(key, Val.List { items: [v] }))
+}
+
+priv fn made_up(title: str, url: str, origin: str) -> Val {
+    Val.Dict { fields: [field("title", text(title)), field("url", text(url)), field("permalink", text("$origin$url")), field("content", Val.Html { v: "" })] }
+}
+
+priv fn read_page(f: str, raw: str, base: str) -> Draft fails { SiteError } {
+    let file = "content/$f"
+    let Source { fields, body } = split_front(file, raw)?
+    let dir = std.path.parent(f) ?? ""
+    if dir == "." { dir = "" }
+    let stem = (std.path.file_name(f) ?? f.clone())
+    stem = stem[..stem.len() - 3].clone()
+    let is_index = stem == "index"
+    // `2026-01-31-hello.md` is dated by its name.
+    if stem.len() > 11 && stem.is_char_boundary(10) && stem.byte(10) == '-' && parse_when(stem[..10].clone()) is .Some(_) {
+        if find_field(fields, "date") is .None { fields.push(field("date", text(stem[..10].clone()))) }
+        stem = stem[11..].clone()
+    }
+    if find_field(fields, "date") is .Some(v) {
+        if parse_when(plain(v) ?? "") is .None {
+            fail SiteError { file, msg: "the date `${plain(v) ?? ""}` should look like 2026-01-31" }
+        }
+    }
+    let slug = str_of(fields, "slug") ?? (if is_index { std.path.file_name(dir) ?? "index" } else { slugify(stem) })
+    if slug.is_empty() || slug.contains("/") { fail SiteError { file, msg: "this page needs a `slug` made of letters or digits" } }
+    let section = dir[..std.text.find_byte_in(dir, 0, dir.len(), '/')].clone()
+    let rel = if is_index { dir } else if dir.is_empty() { slug.clone() } else { "$dir/$slug" }
+    let render = bool_of(fields, "render") ?? true
+    let url = if !render { "" } else if rel.is_empty() { "$base/" } else { "$base/$rel/" }
+    let path = if rel.is_empty() { "index.html" } else { "$rel/index.html" }
+    set_field(mut fields, "slug", Val.Str { v: slug })
+    Draft { file: f.clone(), fields, body, section, is_index, render, url, path }
+}
+
+/// By weight, then newest first, then by file name.
+priv fn sort_pages(mut pages: Vec<Draft>) {
+    pages.sort_by({ (a: Draft, b: Draft) -> std.Ordering =>
+        let w = (int_of(a.fields, "weight") ?? 0).cmp(int_of(b.fields, "weight") ?? 0)
+        if !(w is .Equal) { return w }
+        let d = std.text.cmp(str_of(b.fields, "date") ?? "", str_of(a.fields, "date") ?? "")
+        if !(d is .Equal) { return d }
+        std.text.cmp(a.file, b.file)
+    })
+}
+
+priv fn build_pages(mut eng: Engine, move drafts: Vec<Draft>, urls: Map<str, str>, highlight: bool) {
+    let n = drafts.len()
+    for i in 0..n {
+        let fields = drafts[i].fields.clone()
+        let dir = std.path.parent(drafts[i].file) ?? ""
+        let content = finish_html(markdown_block(drafts[i].body), highlight, { link =>
+            let to = if link.starts_with("/") { link[1..].clone() } else { std.path.normalize(std.path.join(dir, link)) }
+            urls.get_cloned(to) ?? ""
+        })
+        let words = count_words(strip_tags(content))
+        if find_field(fields, "title") is .None { fields.push(field("title", text(""))) }
+        for name in ["description", "date", "tags", "weight", "summary"] {
+            if find_field(fields, name) is .None { fields.push(field(name, .Nil)) }
+        }
+        if drafts[i].body.contains("<!-- more -->") {
+            let cut = drafts[i].body.find("<!-- more -->") ?? 0
+            set_field(mut fields, "summary", Val.Html { v: markdown_block(drafts[i].body[..cut].clone()) })
+        }
+        set_field(mut fields, "url", text(drafts[i].url))
+        set_field(mut fields, "permalink", text(if drafts[i].render { "${eng.origin}${drafts[i].url}" } else { "" }))
+        set_field(mut fields, "path", text(drafts[i].path))
+        set_field(mut fields, "file", text("content/${drafts[i].file}"))
+        set_field(mut fields, "section", text(drafts[i].section))
+        set_field(mut fields, "is_index", Val.Bool { v: drafts[i].is_index })
+        set_field(mut fields, "render", Val.Bool { v: drafts[i].render })
+        set_field(mut fields, "words", Val.Int { v: words.to_i64() })
+        set_field(mut fields, "minutes", Val.Int { v: ((words + 199) / 200).to_i64() })
+        set_field(mut fields, "content", Val.Html { v: content })
+        // The pages on either side, in the order the section lists them.
+        for step in ["previous", "next"] {
+            let v: Val = .Nil
+            let k = i
+            while !drafts[i].is_index {
+                if step == "previous" { if k == 0 { break }; k = k - 1 } else { k = k + 1; if k == n { break } }
+                if drafts[k].section == drafts[i].section && !drafts[k].is_index { v = Val.Page { id: k }; break }
+            }
+            set_field(mut fields, step, move v)
+        }
+        eng.pages.push(Val.Dict { fields })
+    }
+}
+
+/// The template a page names, or the usual one for its place in the site.
+priv fn pick_template(eng: Engine, p: Vec<Field>) -> str fails { SiteError } {
+    let file = str_of(p, "file") ?? ""
+    if str_of(p, "template") is .Some(t) {
+        if eng.templates.contains(t) { return t }
+        fail SiteError { file, msg: "there is no template called `$t`" }
+    }
+    let sec = str_of(p, "section") ?? ""
+    let index = bool_of(p, "is_index") ?? false
+    let tries: Vec<str> = if index && sec.is_empty() { ["index.html", "page.html"] }
+        else if index { ["$sec/index.html", "section.html", "page.html"] }
+        else { ["$sec/page.html", "page.html"] }
+    for t in tries { if eng.templates.contains(t) { return t.clone() } }
+    fail SiteError { file, msg: "this page needs a template: add templates/page.html" }
+}
+
+priv fn sitemap(eng: Engine, shown: Vec<Val>) -> str {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n"
+    for v in shown {
+        out.push("  <url><loc>")
+        push_escaped(mut out, plain(attr(eng, v, "permalink")) ?? "")
+        out.push("</loc>")
+        let when = plain(attr(eng, v, "updated")) ?? ""
+        if when.is_empty() { when = plain(attr(eng, v, "date")) ?? "" }
+        if stamp(when) is .Some(s) { out.push("<lastmod>${s[..10]}</lastmod>") }
+        out.push("</url>\n")
+    }
+    out.push("</urlset>\n")
+    out
+}
+
+/// An Atom feed of the 20 newest dated pages, or nothing when no page has a date.
+priv fn feed(eng: Engine, shown: Vec<Val>, title: str, author: str) -> Option<str> {
+    let dated: Vec<(str, Val)> = []
+    for v in shown {
+        if stamp(plain(attr(eng, v, "date")) ?? "") is .Some(s) { dated.push((s, v.clone())) }
+    }
+    if dated.is_empty() { return .None }
+    dated.sort_by({ (a: (str, Val), b: (str, Val)) -> std.Ordering => std.text.cmp(b.0, a.0) })
+    dated.truncate(20)
+    let home = "${eng.origin}${eng.base}/"
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<feed xmlns=\"http://www.w3.org/2005/Atom\">\n  <title>"
+    push_escaped(mut out, title)
+    out.push("</title>\n  <id>$home</id>\n  <link href=\"$home\"/>\n  <link rel=\"self\" href=\"${home}feed.xml\"/>\n  <updated>${dated[0].0}</updated>\n  <author><name>")
+    push_escaped(mut out, author)
+    out.push("</name></author>\n")
+    for d in dated {
+        let link = escaped(plain(attr(eng, d.1, "permalink")) ?? "")
+        out.push("  <entry>\n    <title>")
+        push_escaped(mut out, plain(attr(eng, d.1, "title")) ?? "")
+        out.push("</title>\n    <id>$link</id>\n    <link href=\"$link\"/>\n    <published>${d.0}</published>\n    <updated>${stamp(plain(attr(eng, d.1, "updated")) ?? "") ?? d.0}</updated>\n    <content type=\"html\">")
+        push_escaped(mut out, plain(attr(eng, d.1, "content")) ?? "")
+        out.push("</content>\n  </entry>\n")
+    }
+    out.push("</feed>\n")
+    .Some(out)
+}

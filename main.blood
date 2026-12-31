@@ -1,0 +1,79 @@
+namespace hemostatic
+
+pub const VERSION: str = "0.1.0"
+
+@derive(cli.Command)
+@cli.Command(name: "hemo", about: "Turns Markdown, data and templates into a static site.")
+pub enum Cmd {
+    @cli.Command(help: "Start a new site")
+    Init {
+        @cli.Command(positional: true, help: "Folder for the site", default: ".", value_name: "DIR")
+        dir: str,
+    },
+    @cli.Command(help: "Write the finished site")
+    Build {
+        @cli.Command(positional: true, help: "The site's folder", default: ".", value_name: "DIR")
+        dir: str,
+        @cli.Command(long: "drafts", help: "Include pages marked draft = true")
+        drafts: bool,
+    },
+    @cli.Command(help: "Preview the site, rebuilding and reloading it as you edit")
+    Serve {
+        @cli.Command(positional: true, help: "The site's folder", default: ".", value_name: "DIR")
+        dir: str,
+        @cli.Command(short: "p", long: "port", help: "Port to listen on", default: "4000")
+        port: u16,
+        @cli.Command(long: "no-drafts", help: "Leave out pages marked draft = true")
+        no_drafts: bool,
+    },
+    @cli.Command(help: "Look for links inside the site that lead nowhere")
+    Check {
+        @cli.Command(positional: true, help: "The site's folder", default: ".", value_name: "DIR")
+        dir: str,
+    },
+}
+
+pub fn count(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }
+
+priv fn run(cmd: Cmd) -> u8 needs { http.App, Preview, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, SiteError, http.RouteConflict } {
+    match cmd {
+        .Init { dir } => {
+            init_site(dir)?
+            std.sys.Stdio.eprintln("started a site in $dir (next: hemo serve $dir)")
+            0
+        },
+        .Build { dir, drafts } => {
+            let start = std.sys.Clock.now()
+            let site = load_site(Options { root: dir.clone(), drafts })?
+            let w = write_site(site, dir)?
+            let ms = (std.sys.Clock.now() - start) / 1000000
+            let line = "${count(site.pages, "page")} into ${site.out_dir}: ${count(w.changed, "file")} written, ${w.same} unchanged"
+            if w.removed > 0 { line.push(", ${w.removed} removed") }
+            if site.drafts_left_out > 0 { line.push(", ${count(site.drafts_left_out, "draft")} left out") }
+            std.sys.Stdio.eprintln("$line ($ms ms)")
+            0
+        },
+        .Serve { dir, port, no_drafts } => {
+            serve_site(Options { root: dir.clone(), drafts: !no_drafts, base_url: .Some("http://localhost:$port") }, port)?
+            0
+        },
+        .Check { dir } => {
+            let site = load_site(Options { root: dir.clone() })?
+            let bad = broken_links(site, dir, site.base, site.origin)?
+            for b in bad { std.sys.Stdio.write_out("$b\n")? }
+            std.sys.Stdio.eprintln(if bad.is_empty() { "every link inside the site works" } else { count(bad.len(), "broken link") })
+            if bad.is_empty() { 0 } else { 1 }
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Preview.Memory, App.Preview } {
+        let cmd = try { cli.parse_versioned<Cmd>("hemo", VERSION, std.os.args())? } catch { u => return cli.report(u) }
+        try { run(cmd)? } catch {
+            SiteError { file, line, msg } => { std.sys.Stdio.eprintln("hemo: ${SiteError { file, line, msg }.format()}"); 1 },
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("hemo: $path: ${kind.message()}"); 1 },
+            _ => 1,
+        }
+    }
+}

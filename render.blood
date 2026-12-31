@@ -1,0 +1,463 @@
+namespace hemostatic
+
+/// Everything that templates share while a site is built.
+pub struct Engine {
+    templates: Map<str, Template>,
+    pages: Vec<Val>,
+    globals: Vec<Field>,
+    /// `https://example.com`, without the path.
+    origin: str = "",
+    /// The path the site lives under, such as `/blog`, or "".
+    base: str = "",
+}
+
+/// Names set while one template runs; later ones hide earlier ones.
+pub struct Scope { vars: Vec<Field> }
+
+/// Renders the template called `name` with `vars` on top of the engine's globals.
+pub fn render(eng: Engine, name: str, move vars: Vec<Field>) -> str fails { SiteError } {
+    let chain: Vec<str> = []
+    let at = name.clone()
+    while true {
+        if chain.contains(at) { fail SiteError { file: "templates/$name", msg: "`$at` extends itself" } }
+        let .Some(t) = eng.templates.get_view(at) else {
+            let who = if chain.len() > 0 { chain[chain.len() - 1].clone() } else { name.clone() }
+            fail SiteError { file: "templates/$who", msg: "there is no template called `$at`" }
+        }
+        chain.push(at)
+        if t.parent.is_empty() { break }
+        at = t.parent.clone()
+    }
+    let run = Run { chain, file: "" }
+    let scope = Scope { vars }
+    let out = ""
+    // A child's text outside its blocks is never printed, but its {% set %} lines still count.
+    for name in run.chain.clone() {
+        let .Some(t) = eng.templates.get_view(name) else { continue }
+        run.file = t.file.clone()
+        if t.parent.is_empty() {
+            render_nodes(eng, mut run, mut scope, t.nodes, mut out)?
+        } else {
+            for n in t.nodes {
+                if n is .Set { name: k, e } {
+                    let v = eval(eng, run.file, scope, e)?
+                    scope.vars.push(field(k.clone(), move v))
+                }
+            }
+        }
+    }
+    out
+}
+
+priv struct Run {
+    /// The template asked for, then the one it extends, and so on.
+    chain: Vec<str>,
+    file: str,
+    depth: u64 = 0,
+}
+
+priv fn render_nodes(eng: Engine, mut run: Run, mut scope: Scope, nodes: Vec<Node>, mut out: str) fails { SiteError } {
+    run.depth = run.depth + 1
+    if run.depth > 100 { fail SiteError { file: run.file.clone(), msg: "templates include each other without end" } }
+    for n in nodes {
+        match n {
+            .Text { s } => out.push(s),
+            .Out { e, line } => {
+                let v = eval(eng, run.file, scope, e)?
+                match v {
+                    .Html { v: s } => out.push(s),
+                    _ => match plain(v) {
+                        .Some(s) => push_escaped(mut out, s),
+                        .None => fail SiteError { file: run.file.clone(), line, msg: "this is ${kind_name(v)}, which can't be printed" },
+                    },
+                }
+            },
+            .If { arms, other } => {
+                let done = false
+                for arm in arms {
+                    if truthy(eval(eng, run.file, scope, arm.cond)?) {
+                        render_nodes(eng, mut run, mut scope, arm.body, mut out)?
+                        done = true
+                        break
+                    }
+                }
+                if !done { render_nodes(eng, mut run, mut scope, other, mut out)? }
+            },
+            .Set { name, e } => {
+                let v = eval(eng, run.file, scope, e)?
+                scope.vars.push(field(name, move v))
+            },
+            .For { key, name, over, body, other, line } => {
+                let v = eval(eng, run.file, scope, over)?
+                let pairs: Vec<Field> = []
+                match move v {
+                    .List { items } => {
+                        let i: i64 = 0
+                        for x in move items {
+                            pairs.push(Field { key: if key.is_empty() { "" } else { "$i" }, val: x })
+                            i = i + 1
+                        }
+                    },
+                    .Dict { fields } => {
+                        if key.is_empty() { fail SiteError { file: run.file.clone(), line, msg: "this is a table: write {% for name, value in … %}" } }
+                        pairs = fields
+                    },
+                    .Nil => (),
+                    x => fail SiteError { file: run.file.clone(), line, msg: "this is ${kind_name(x)}, not a list" },
+                }
+                let total = pairs.len()
+                if total == 0 { render_nodes(eng, mut run, mut scope, other, mut out)? }
+                let mark = scope.vars.len()
+                let i: u64 = 0
+                for pair in move pairs {
+                    let Field { key: k, val } = move pair
+                    if !key.is_empty() { scope.vars.push(Field { key: key.clone(), val: Val.Str { v: k } }) }
+                    scope.vars.push(Field { key: name.clone(), val })
+                    scope.vars.push(field("loop", Val.Dict { fields: [
+                        field("index", Val.Int { v: i.to_i64() + 1 }),
+                        field("index0", Val.Int { v: i.to_i64() }),
+                        field("first", Val.Bool { v: i == 0 }),
+                        field("last", Val.Bool { v: i + 1 == total }),
+                        field("length", Val.Int { v: total.to_i64() }),
+                    ] }))
+                    render_nodes(eng, mut run, mut scope, body, mut out)?
+                    scope.vars.truncate(mark)
+                    i = i + 1
+                }
+            },
+            .Include { name, line } => {
+                let .Some(t) = eng.templates.get_view(name) else {
+                    fail SiteError { file: run.file.clone(), line, msg: "there is no template called `$name`" }
+                }
+                let was = run.file.clone()
+                let mark = scope.vars.len()
+                run.file = t.file.clone()
+                render_nodes(eng, mut run, mut scope, t.nodes, mut out)?
+                scope.vars.truncate(mark)
+                run.file = was
+            },
+            .Block { name } => {
+                // The most specific template that fills the block wins.
+                let was = run.file.clone()
+                let mark = scope.vars.len()
+                let done = false
+                for owner in run.chain.clone() {
+                    if done { break }
+                    let .Some(t) = eng.templates.get_view(owner) else { continue }
+                    for b in t.blocks {
+                        if b.name == name {
+                            run.file = t.file.clone()
+                            render_nodes(eng, mut run, mut scope, b.body, mut out)?
+                            done = true
+                            break
+                        }
+                    }
+                }
+                if !done {
+                    // A block inside an included file.
+                    if eng.templates.get_view(was["templates/".len()..]) is .Some(t) {
+                        for b in t.blocks { if b.name == name { render_nodes(eng, mut run, mut scope, b.body, mut out)? } }
+                    }
+                }
+                scope.vars.truncate(mark)
+                run.file = was
+            },
+        }
+    }
+    run.depth = run.depth - 1
+}
+
+/// The value stored at a plain path such as `site.title`, without copying it.
+priv fn path_view(eng: Engine, scope: Scope, e: Expr) -> Option<view Val> from { eng, scope } {
+    match e {
+        .Var { name, .. } => {
+            let i = scope.vars.len()
+            while i > 0 {
+                i = i - 1
+                if scope.vars[i].key == name { return .Some(scope.vars[i].val) }
+            }
+            find_field(eng.globals, name)
+        },
+        .Attr { base, name } => {
+            match path_view(eng, scope, base.view()) {
+                .Some(v) => attr_view(eng, v, name),
+                .None => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn attr_view(eng: Engine, v: Val, name: str) -> Option<view Val> from { eng, v } {
+    match v {
+        .Dict { fields } => find_field(fields, name),
+        .Page { id } => match eng.pages[id] { .Dict { fields } => find_field(fields, name), _ => .None },
+        _ => .None,
+    }
+}
+
+/// The value called `name` inside `v`.
+pub fn attr(eng: Engine, v: Val, name: str) -> Val {
+    match attr_view(eng, v, name) { .Some(x) => x.to_owned(), .None => Val.Nil }
+}
+
+pub fn eval(eng: Engine, file: str, scope: Scope, e: Expr) -> Val fails { SiteError } {
+    match e {
+        .Lit { v } => v.clone(),
+        .Var { name, line } => match path_view(eng, scope, e) {
+            .Some(v) => v.to_owned(),
+            .None => fail SiteError { file: file.clone(), line, msg: "I don't know the name `$name`" },
+        },
+        .Attr { base, name } => {
+            if path_view(eng, scope, e) is .Some(v) { return v.to_owned() }
+            attr(eng, eval(eng, file, scope, base.view())?, name)
+        },
+        .Index { base, key } => {
+            let b = eval(eng, file, scope, base.view())?
+            let k = eval(eng, file, scope, key.view())?
+            match (b, k) {
+                (.List { items }, .Int { v: n }) => {
+                    let i = if n < 0 { n + items.len().to_i64() } else { n }
+                    if i >= 0 && i < items.len().to_i64() { items[i.to_u64()].clone() } else { .Nil }
+                },
+                _ => attr(eng, b, plain(k) ?? ""),
+            }
+        },
+        .Items { items } => {
+            let out: Vec<Val> = []
+            for x in items { out.push(eval(eng, file, scope, x)?) }
+            Val.List { items: out }
+        },
+        .Unary { op, x, line } => {
+            let v = eval(eng, file, scope, x.view())?
+            if op is .Not { return Val.Bool { v: !truthy(v) } }
+            match v {
+                .Int { v: n } => Val.Int { v: 0i64.checked_sub(n) ?? 0 },
+                .Float { v: r } => Val.Float { v: -r },
+                _ => fail SiteError { file: file.clone(), line, msg: "`-` needs a number, and this is ${kind_name(v)}" },
+            }
+        },
+        .Binary { op, a, b, line } => {
+            let x = eval(eng, file, scope, a.view())?
+            if op is .Or { return if truthy(x) { x } else { eval(eng, file, scope, b.view())? } }
+            if op is .And { return if truthy(x) { eval(eng, file, scope, b.view())? } else { x } }
+            let y = eval(eng, file, scope, b.view())?
+            binary(eng, file, line, op, x, y)?
+        },
+        .Filter { x, name, args, line } => {
+            // `default` is there to be used on names that may not exist.
+            let v: Val = if name == "default" && x.view() is .Var { .. } {
+                match path_view(eng, scope, x.view()) { .Some(v) => v.to_owned(), .None => Val.Nil }
+            } else { eval(eng, file, scope, x.view())? }
+            let vals: Vec<Val> = []
+            for arg in args { vals.push(eval(eng, file, scope, arg)?) }
+            filter(eng, file, line, name, move v, vals)?
+        },
+    }
+}
+
+priv fn binary(eng: Engine, file: str, line: u64, op: Op, x: Val, y: Val) -> Val fails { SiteError } {
+    match op {
+        .Eq => Val.Bool { v: same(x, y) },
+        .Ne => Val.Bool { v: !same(x, y) },
+        .Lt => Val.Bool { v: compare(x, y) is .Less },
+        .Gt => Val.Bool { v: compare(x, y) is .Greater },
+        .Le => Val.Bool { v: !(compare(x, y) is .Greater) },
+        .Ge => Val.Bool { v: !(compare(x, y) is .Less) },
+        .In => Val.Bool { v: holds(eng, y, x) },
+        .NotIn => Val.Bool { v: !holds(eng, y, x) },
+        .Join => {
+            if x is .Html { .. } || y is .Html { .. } {
+                return Val.Html { v: "${as_html(x)}${as_html(y)}" }
+            }
+            Val.Str { v: "${plain(x) ?? ""}${plain(y) ?? ""}" }
+        },
+        _ => {
+            if x is .Int { v: a } && y is .Int { v: b } {
+                let r: Option<i64> = match op {
+                    .Add => try a.checked_add(b),
+                    .Sub => try a.checked_sub(b),
+                    .Mul => try a.checked_mul(b),
+                    .Rem => if b == 0 || b == -1 { .None } else { .Some(a % b) },
+                    _ => if b == 0 || b == -1 || a % b != 0 { .None } else { .Some(a / b) },
+                }
+                if r is .Some(n) { return Val.Int { v: n } }
+                if b == 0 { fail SiteError { file: file.clone(), line, msg: "this divides by zero" } }
+            }
+            let a = number(x)
+            let b = number(y)
+            if a is .Some(p) && b is .Some(q) {
+                return Val.Float { v: match op { .Add => p + q, .Sub => p - q, .Mul => p * q, .Div => p / q, _ => p - q * (p / q).trunc() } }
+            }
+            fail SiteError { file: file.clone(), line, msg: "arithmetic needs two numbers, and this is ${kind_name(x)} and ${kind_name(y)} (use ~ to join text)" }
+        },
+    }
+}
+
+priv fn holds(eng: Engine, box: Val, x: Val) -> bool {
+    match box {
+        .List { items } => {
+            for it in items { if same(it, x) { return true } }
+            false
+        },
+        .Dict { .. } => !(attr(eng, box, plain(x) ?? "") is .Nil),
+        .Str { v: s } => s.contains(plain(x) ?? ""),
+        .Html { v: s } => s.contains(plain(x) ?? ""),
+        _ => false,
+    }
+}
+
+priv fn as_html(v: Val) -> str {
+    match v { .Html { v: s } => s.clone(), _ => escaped(plain(v) ?? "") }
+}
+
+/// Puts the site's base path in front of an address that starts with `/`.
+pub fn with_base(base: str, url: str) -> str {
+    if url.starts_with("/") && !url.starts_with("//") { "$base$url" } else { url.clone() }
+}
+
+priv fn misuse(file: str, line: u64, name: str, msg: str) -> SiteError {
+    SiteError { file: file.clone(), line, msg: "`$name` $msg" }
+}
+
+priv fn filter(eng: Engine, file: str, line: u64, name: str, move v: Val, args: Vec<Val>) -> Val fails { SiteError } {
+    let arg = if args.len() > 0 { plain(args[0]) ?? "" } else { "" }
+    if name == "default" { return if truthy(v) || args.is_empty() { v } else { args[0].clone() } }
+    if name == "json" {
+        let out = ""
+        push_json(mut out, v, eng.pages)
+        return Val.Html { v: out }
+    }
+    // Filters on lists.
+    if name == "length" {
+        return Val.Int { v: match v {
+            .List { items } => items.len().to_i64(),
+            .Dict { fields } => fields.len().to_i64(),
+            _ => { let n: i64 = 0; for _c in (plain(v) ?? "").chars() { n = n + 1 }; n },
+        } }
+    }
+    if name == "first" || name == "last" {
+        return match v {
+            .List { items } => if items.is_empty() { .Nil } else if name == "first" { items[0].clone() } else { items[items.len() - 1].clone() },
+            _ => .Nil,
+        }
+    }
+    if name == "sort" || name == "reverse" || name == "limit" || name == "where" || name == "group_by" || name == "join" {
+        let items: Vec<Val> = match move v {
+            .List { items } => items,
+            .Nil => [],
+            x => fail misuse(file, line, name, "needs a list, and this is ${kind_name(x)}"),
+        }
+        return list_filter(eng, name, arg, move items, args) catch { e => fail misuse(file, line, name, e.msg) }
+    }
+    // Filters on text.
+    let safe = v is .Html { .. }
+    let .Some(s) = plain(v) else { fail misuse(file, line, name, "needs text, and this is ${kind_name(v)}") }
+    if name == "safe" { return Val.Html { v: s } }
+    if name == "escape" { return Val.Html { v: if safe { s } else { escaped(s) } } }
+    if name == "markdown" { return Val.Html { v: markdown_block(s) } }
+    if name == "inline_markdown" { return Val.Html { v: markdown_inline(s) } }
+    if name == "strip_tags" { return Val.Str { v: html.decode_entities(strip_tags(s)) } }
+    if name == "slugify" { return Val.Str { v: slugify(s) } }
+    if name == "url" { return Val.Str { v: with_base(eng.base, s) } }
+    if name == "absolute_url" {
+        let u = with_base(eng.base, s)
+        return Val.Str { v: if u.starts_with("/") { "${eng.origin}$u" } else { u } }
+    }
+    if name == "date" {
+        if s.is_empty() { return .Nil }
+        let .Some(when) = parse_when(s) else { fail misuse(file, line, name, "needs a date like 2026-01-31, and this is `$s`") }
+        let fmt = if arg.is_empty() { "%Y-%m-%d" } else { arg }
+        // `%-d` is the day without a leading zero, which Blood's own formatter doesn't have.
+        return Val.Str { v: std.time.format_civil(when, fmt.replace("%-d", "${when.date.day.to_u64()}")) }
+    }
+    let r = if name == "upper" { s.upper() }
+        else if name == "lower" { s.lower() }
+        else if name == "trim" { s.trim() }
+        else if name == "replace" {
+            if args.len() != 2 || arg.is_empty() { fail misuse(file, line, name, "needs two texts: what to look for, and what to put there") }
+            s.replace(arg, plain(args[1]) ?? "")
+        }
+        else if name == "truncate" { truncate(s, if args.len() > 0 && args[0] is .Int { v: n } && n > 0 { n.to_u64() } else { 160 }) }
+        else { fail SiteError { file: file.clone(), line, msg: "I don't know the filter `$name`" } }
+    if safe && name != "truncate" { Val.Html { v: r } } else { Val.Str { v: r } }
+}
+
+/// Cuts at a word, and marks the cut with `…`.
+priv fn truncate(s: str, most: u64) -> str {
+    let n: u64 = 0
+    let end: u64 = 0
+    let word: u64 = 0
+    while end < s.len() {
+        if n == most {
+            let cut = if word > 0 { word } else { end }
+            return "${s[..cut].trim()}…"
+        }
+        if s.byte(end) == ' ' { word = end }
+        end = end + 1
+        while end < s.len() && !s.is_char_boundary(end) { end = end + 1 }
+        n = n + 1
+    }
+    s.clone()
+}
+
+priv fn list_filter(eng: Engine, name: str, arg: str, move items: Vec<Val>, args: Vec<Val>) -> Val fails { SiteError } {
+    if name == "join" {
+        let parts: Vec<str> = [as_html(x) for x in items]
+        return Val.Html { v: std.text.join(parts, escaped(arg)) }
+    }
+    if name == "reverse" {
+        let out: Vec<Val> = []
+        while items.len() > 0 { out.push(items.pop() ?? Val.Nil) }
+        return Val.List { items: out }
+    }
+    if name == "limit" {
+        if !(args.len() == 1 && args[0] is .Int { .. }) { fail SiteError { file: "", msg: "needs a number" } }
+        if args[0] is .Int { v: n } && n >= 0 && n.to_u64() < items.len() { items.truncate(n.to_u64()) }
+        return Val.List { items }
+    }
+    if name == "sort" {
+        return Val.List { items: sort_by_key(eng, move items, arg) }
+    }
+    if arg.is_empty() { fail SiteError { file: "", msg: "needs the name of a field" } }
+    if name == "where" {
+        let out: Vec<Val> = []
+        for x in move items {
+            let got = attr(eng, x, arg)
+            if if args.len() > 1 { same(got, args[1]) || (got is .List { .. } && holds(eng, got, args[1])) } else { truthy(got) } { out.push(x) }
+        }
+        return Val.List { items: out }
+    }
+    // group_by: `date` fields can be grouped by year with group_by("date", 4).
+    let keep: u64 = if args.len() > 1 && args[1] is .Int { v: n } && n > 0 { n.to_u64() } else { 0 }
+    let names: Vec<str> = []
+    let groups: Vec<Vec<Val>> = []
+    for x in move items {
+        let k = plain(attr(eng, x, arg)) ?? ""
+        if keep > 0 && k.len() > keep { k = k[..k.floor_char_boundary(keep)].clone() }
+        let at = names.len()
+        for i in 0..names.len() { if names[i] == k { at = i } }
+        if at == names.len() { names.push(k); groups.push([]) }
+        groups[at].push(x)
+    }
+    let out: Vec<Val> = []
+    let i: u64 = 0
+    for g in move groups {
+        out.push(Val.Dict { fields: [field("name", text(names[i])), field("items", Val.List { items: g })] })
+        i = i + 1
+    }
+    Val.List { items: out }
+}
+
+/// Sorts without changing the order of equal items.
+priv fn sort_by_key(eng: Engine, move items: Vec<Val>, key: str) -> Vec<Val> {
+    let keyed: Vec<(Val, u64)> = []
+    for i in 0..items.len() {
+        keyed.push((if key.is_empty() { items[i].clone() } else { attr(eng, items[i], key) }, i))
+    }
+    keyed.sort_by({ (a: (Val, u64), b: (Val, u64)) -> std.Ordering =>
+        let o = compare(a.0, b.0)
+        if o is .Equal { a.1.cmp(b.1) } else { o }
+    })
+    [items[k.1].clone() for k in keyed]
+}

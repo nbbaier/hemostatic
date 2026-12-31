@@ -1,0 +1,142 @@
+namespace hemostatic
+
+/// The site as it is being previewed: kept in memory, so nothing is written while you work.
+priv struct Shown {
+    files: Map<str, Payload>,
+    version: u64,
+    /// Why the last build failed, or "".
+    trouble: str,
+    /// A folder to look in for files the site doesn't make itself, or "".
+    behind: str,
+}
+
+service Preview {
+    fn put(move files: Map<str, Payload>, behind: str)
+    fn fail_with(msg: str)
+    fn version() -> u64
+    fn trouble() -> str
+    fn behind() -> str
+    fn find(path: str) -> Option<Payload>
+}
+
+layer Preview.Memory: Preview {
+    let state: std.sync.Shared<std.sync.Mutex<Shown>> = std.sync.Shared.new_mutex<Shown>(Shown { files: Map.new(), version: 0, trouble: "", behind: "" })
+
+    fn put(move files: Map<str, Payload>, behind: str) {
+        std.sync.Shared.with_mutex(state, { mut s => s = Shown { files: files.clone(), version: s.version + 1, trouble: "", behind: behind.clone() } })
+    }
+    fn fail_with(msg: str) {
+        std.sync.Shared.with_mutex(state, { mut s => s.trouble = msg.clone(); s.version = s.version + 1 })
+    }
+    fn version() -> u64 { std.sync.Shared.with_mutex(state, { s => s.version }) }
+    fn trouble() -> str { std.sync.Shared.with_mutex(state, { s => s.trouble.clone() }) }
+    fn behind() -> str { std.sync.Shared.with_mutex(state, { s => s.behind.clone() }) }
+    fn find(path: str) -> Option<Payload> { std.sync.Shared.with_mutex(state, { s => s.files.get_cloned(path) }) }
+}
+
+layer App.Preview: http.App needs { Preview, std.sys.Fs } {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if !(req.method() is .Get || req.method() is .Head) { return http.Response.status(405) }
+        let raw = std.text.from_utf8_lossy(req.path())
+        answer(raw)
+    }
+}
+
+priv fn answer(raw: str) -> http.Response needs { Preview, std.sys.Fs } {
+    if raw == "/_hemo/version" { return http.Response.text(200, "${Preview.version()}").with_header("Cache-Control", "no-store") }
+    let path = ""
+    std.url.decode_component(raw, mut path) ?? { return http.Response.status(400) }
+    let trouble = Preview.trouble()
+    let wants_page = path.ends_with("/") || path.ends_with(".html") || !(std.path.file_name(path) ?? "").contains(".")
+    if !trouble.is_empty() && wants_page {
+        return page_response(500, "<!doctype html><meta charset=utf-8><title>hemo: this site has a problem</title><body style=\"font:16px/1.5 system-ui;max-width:48rem;margin:3rem auto;padding:0 1rem\"><h1 style=\"font-size:1.25rem\">This site has a problem</h1><pre style=\"white-space:pre-wrap;background:#fdf0f0;color:#7a1020;padding:1rem\">${escaped(trouble)}</pre><p>The page reloads once it is fixed.</p>")
+    }
+    for part in path.split("/") { if part.starts_with(".") && part != ".well-known" { return missing() } }
+    let rel = path
+    while rel.starts_with("/") { rel = rel[1..].clone() }
+    if rel.is_empty() || rel.ends_with("/") { rel.push("index.html") }
+    let got = Preview.find(rel)
+    if got is .None && Preview.find("$rel/index.html") is .Some(_) {
+        return http.Response.status(301).with_header("Location", "$raw/")
+    }
+    let bytes: Option<Vec<u8>> = match got {
+        .Some(p) => try bytes_of(p),
+        .None => {
+            let behind = Preview.behind()
+            if behind.is_empty() { .None } else { try std.sys.Fs.read("$behind/$rel") }
+        },
+    }
+    let .Some(body) = bytes else { return missing() }
+    if rel.ends_with(".html") { return page_response(200, std.text.from_utf8_lossy(body)) }
+    let kind = std.mime.from_path(rel) ?? "application/octet-stream"
+    if kind.starts_with("text/") && !kind.contains("charset") { kind = "$kind; charset=utf-8" }
+    http.Response.bytes(200, move body).with_content_type(kind).with_header("Cache-Control", "no-store")
+}
+
+priv fn missing() -> http.Response needs { Preview, std.sys.Fs } {
+    match Preview.find("404.html") {
+        .Some(p) => match p { .Text { s } => page_response(404, s), .Copy { .. } => http.Response.status(404) },
+        .None => page_response(404, "<!doctype html><title>Not found</title><p>There is no page here."),
+    }
+}
+
+/// A page with the script that reloads it after the next build.
+priv fn page_response(status: u16, page: str) -> http.Response needs { Preview } {
+    let script = "<script>setInterval(async()=>{try{if(await(await fetch('/_hemo/version')).text()!=='${Preview.version()}')location.reload()}catch{}},400)</script>"
+    let at = std.text.rfind(page, "</body>") ?? page.len()
+    http.Response.text(status, "${page[..at]}$script${page[at..]}").with_content_type("text/html; charset=utf-8").with_header("Cache-Control", "no-store")
+}
+
+/// A line per source file, which changes when any of them does.
+priv fn fingerprint(root: str) -> str needs { std.sys.Fs } {
+    let out = ""
+    for d in ["content", "templates", "static", "data"] {
+        for f in walk("$root/$d", true) ?? [] {
+            out.push("$d/$f")
+            push_stat(mut out, "$root/$d/$f")
+        }
+    }
+    push_stat(mut out, "$root/hemostatic.toml")
+    out
+}
+
+priv fn push_stat(mut out: str, path: str) needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    if st is .Some(s) { out.push(" ${s.modified.ns} ${s.len}\n") }
+}
+
+priv fn refresh(opts: Options) needs { std.sys.Fs, std.sys.Stdio, Preview } {
+    try {
+        let site = load_site(opts)?
+        let files: Map<str, Payload> = Map.new()
+        for o in site.outputs { files.insert(o.path.clone(), o.payload.clone()) }
+        let behind = if is_outside(opts.root, site.out_dir)? { site.out_dir.clone() } else { "" }
+        Preview.put(move files, behind)
+        std.sys.Stdio.eprintln("built ${count(site.pages, "page")}")
+    } catch {
+        SiteError { file, line, msg } => tell(SiteError { file, line, msg }.format()),
+        std.sys.IoError { path, kind } => tell("$path: ${kind.message()}"),
+    }
+}
+
+priv fn tell(msg: str) needs { std.sys.Stdio, Preview } {
+    std.sys.Stdio.eprintln("hemo: $msg")
+    Preview.fail_with(msg)
+}
+
+/// Serves the site on this machine until it is stopped, rebuilding it after each change.
+pub fn serve_site(opts: Options, port: u16) needs { http.App, Preview, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
+    let last = fingerprint(opts.root)
+    refresh(opts)
+    std.sys.Stdio.eprintln("http://localhost:$port (Ctrl-C to stop)")
+    http.serve_with(port, http.ServeOptions { tick_ms: .Some(250) }, { _ =>
+        let now = fingerprint(opts.root)
+        if now != last {
+            last = now
+            refresh(opts)
+        }
+        .Continue
+    })?
+}

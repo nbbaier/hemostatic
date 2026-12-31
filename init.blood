@@ -1,0 +1,93 @@
+namespace hemostatic
+
+priv struct Starter { path: str, body: str }
+
+/// The files of a new site: a home page, one post, and the templates and styles they use.
+priv fn starter() -> Vec<Starter> {
+    [
+        Starter { path: "hemostatic.toml", body: r#"title = "My site"
+# Set this to the site's address to get feed.xml and sitemap.xml.
+base_url = ""
+author = ""
+output = "public"
+"# },
+        Starter { path: ".gitignore", body: "/public/\n" },
+        Starter { path: "content/index.md", body: r#"+++
+title = "Home"
++++
+
+Welcome. This page is `content/index.md`.
+"# },
+        Starter { path: "content/posts/hello.md", body: r#"+++
+title = "Hello"
+date = 2026-01-31
+tags = ["first"]
++++
+
+A first post, back to the [home page](/index.md).
+
+```python
+print("hello")
+```
+"# },
+        Starter { path: "templates/base.html", body: r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% if page.title and page.url != "/" %}{{ page.title }} · {% endif %}{{ site.title }}</title>
+  <link rel="stylesheet" href="{{ "/style.css" | url }}">
+</head>
+<body>
+  <header><a href="{{ "/" | url }}">{{ site.title }}</a></header>
+  <main>
+    {% block main %}
+    {% endblock %}
+  </main>
+</body>
+</html>
+"# },
+        Starter { path: "templates/index.html", body: r#"{% extends "base.html" %}
+{% block main %}
+{{ page.content }}
+<ul>
+  {% for post in site.sections.posts %}
+  <li><a href="{{ post.url }}">{{ post.title }}</a> {{ post.date | date("%-d %B %Y") }}</li>
+  {% endfor %}
+</ul>
+{% endblock %}
+"# },
+        Starter { path: "templates/page.html", body: r#"{% extends "base.html" %}
+{% block main %}
+<h1>{{ page.title }}</h1>
+{% if page.date %}
+<p><time datetime="{{ page.date }}">{{ page.date | date("%-d %B %Y") }}</time></p>
+{% endif %}
+{{ page.content }}
+{% endblock %}
+"# },
+        Starter { path: "static/style.css", body: r#"body { max-width: 40rem; margin: 2rem auto; padding: 0 1rem; font: 1.0625rem/1.6 system-ui, sans-serif; }
+pre { overflow-x: auto; padding: 1rem; background: #f6f6f4; }
+.hl-keyword { color: #a3123a; }
+.hl-string { color: #1c6b3c; }
+.hl-comment { color: #6b6b6b; font-style: italic; }
+.hl-number, .hl-constant { color: #8a4b00; }
+.hl-type, .hl-function { color: #1f4e9c; }
+.hl-added { color: #1c6b3c; }
+.hl-removed { color: #a3123a; }
+"# },
+    ]
+}
+
+/// Starts a site in `dir`. Refuses if any of its files is already there, before writing one.
+pub fn init_site(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, SiteError } {
+    let files = starter()
+    for f in files {
+        if std.sys.Fs.exists("$dir/${f.path}")? { fail SiteError { file: "$dir/${f.path}", msg: "this file is already here, so nothing was written" } }
+    }
+    for f in files {
+        let to = "$dir/${f.path}"
+        std.sys.Fs.make_dir_all(std.path.parent(to) ?? dir)?
+        std.sys.write_text(to, f.body)?
+    }
+}

@@ -1,0 +1,419 @@
+namespace hemostatic
+
+@derive(Copy, Eq)
+pub enum Op { Or, And, Not, Eq, Ne, Lt, Le, Gt, Ge, In, NotIn, Join, Add, Sub, Mul, Div, Rem, Neg }
+
+pub enum Expr {
+    Lit { v: Val },
+    Var { name: str, line: u64 },
+    Attr { base: Box<Expr>, name: str },
+    Index { base: Box<Expr>, key: Box<Expr> },
+    Unary { op: Op, x: Box<Expr>, line: u64 },
+    Binary { op: Op, a: Box<Expr>, b: Box<Expr>, line: u64 },
+    Filter { x: Box<Expr>, name: str, args: Vec<Expr>, line: u64 },
+    Items { items: Vec<Expr> },
+}
+
+pub struct Arm { cond: Expr, body: Vec<Node> }
+
+pub enum Node {
+    Text { s: str },
+    Out { e: Expr, line: u64 },
+    If { arms: Vec<Arm>, other: Vec<Node> },
+    For { key: str, name: str, over: Expr, body: Vec<Node>, other: Vec<Node>, line: u64 },
+    Set { name: str, e: Expr },
+    Include { name: str, line: u64 },
+    Block { name: str },
+}
+
+pub struct BlockDef { name: str, body: Vec<Node> }
+
+pub struct Template { file: str, parent: str, nodes: Vec<Node>, blocks: Vec<BlockDef> }
+
+priv struct Parser {
+    file: str,
+    src: str,
+    at: u64 = 0,
+    /// Where the current tag's inside ends.
+    lim: u64 = 0,
+    /// Where text goes on after the current tag.
+    after: u64 = 0,
+    parent: str = "",
+    blocks: Vec<BlockDef> = [],
+    depth: u64 = 0,
+}
+
+pub fn parse_template(file: str, raw: str) -> Template fails { SiteError } {
+    let p = Parser { file: file.clone(), src: raw.replace("\r\n", "\n") }
+    let nodes: Vec<Node> = []
+    let stop = parse_nodes(mut p, mut nodes)?
+    if stop.len() > 0 { p.oops("{% $stop %} has nothing to close here")? }
+    let Parser { parent, blocks, .. } = move p
+    Template { file: file.clone(), parent, nodes, blocks }
+}
+
+priv fn Parser.line(p: Parser) -> u64 {
+    let n: u64 = 1
+    for i in 0..std.num.min(p.at, p.src.len()) { if p.src.byte(i) == '\n' { n = n + 1 } }
+    n
+}
+
+priv fn Parser.oops(p: Parser, msg: str) fails { SiteError } {
+    fail SiteError { file: p.file.clone(), line: p.line(), msg: msg.clone() }
+}
+
+priv fn is_name(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
+
+/// Opens the tag at `p.at`, whose closing mark is `close`. Returns the text start to keep up to:
+/// a `{% %}` or `{# #}` alone on its line takes the whole line with it.
+priv fn open_tag(mut p: Parser, close: str, from: u64) -> u64 fails { SiteError } {
+    let start = p.at
+    let i = start + 2
+    let quote: u8 = 0
+    let n = p.src.len()
+    let found = false
+    while i + 1 < n {
+        let b = p.src.byte(i)
+        if quote != 0 && close != "#}" {
+            if b == '\\' { i = i + 1 } else if b == quote { quote = 0 }
+        } else if b == close.byte(0) && p.src.byte(i + 1) == '}' {
+            found = true
+            break
+        } else if b == '"' || b == '\'' { quote = b }
+        i = i + 1
+    }
+    if !found { p.oops("this tag is never closed with $close")? }
+    let trim_before = p.src.byte(start + 2) == '-' && start + 2 < i
+    let trim_after = p.src.byte(i - 1) == '-' && i - 1 > start + 2
+    p.at = if trim_before { start + 3 } else { start + 2 }
+    p.lim = if trim_after { i - 1 } else { i }
+    p.after = i + 2
+    let keep = start
+    if close != "}}" {
+        let a = start
+        while a > from && (p.src.byte(a - 1) == ' ' || p.src.byte(a - 1) == '\t') { a = a - 1 }
+        let z = p.after
+        while z < n && (p.src.byte(z) == ' ' || p.src.byte(z) == '\t') { z = z + 1 }
+        if (a == 0 || p.src.byte(a - 1) == '\n') && (z == n || p.src.byte(z) == '\n') {
+            keep = a
+            p.after = std.num.min(z + 1, n)
+        }
+    }
+    if trim_before { while keep > from && std.text.is_ascii_space(p.src.byte(keep - 1)) { keep = keep - 1 } }
+    if trim_after { while p.after < n && std.text.is_ascii_space(p.src.byte(p.after)) { p.after = p.after + 1 } }
+    keep
+}
+
+/// Reads nodes until a tag that belongs to an enclosing block, and returns that tag's name with
+/// the parser just behind it; "" at the end of the file.
+priv fn parse_nodes(mut p: Parser, mut out: Vec<Node>) -> str fails { SiteError } {
+    p.depth = p.depth + 1
+    if p.depth > 100 { p.oops("blocks are nested too deeply")? }
+    let from = p.at
+    while p.at + 1 < p.src.len() {
+        if p.src.byte(p.at) != '{' { p.at = p.at + 1; continue }
+        let kind = p.src.byte(p.at + 1)
+        if kind != '{' && kind != '%' && kind != '#' { p.at = p.at + 1; continue }
+        let close = if kind == '{' { "}}" } else if kind == '%' { "%}" } else { "#}" }
+        let keep = open_tag(mut p, close, from)?
+        if keep > from { out.push(Node.Text { s: p.src[from..keep].clone() }) }
+        if kind == '{' {
+            let line = p.line()
+            let e = parse_expr(mut p, 0)?
+            end_tag(mut p)?
+            out.push(Node.Out { e, line })
+        } else if kind == '%' {
+            let word = p.word()
+            if word == "elif" || word == "else" || word == "endif" || word == "endfor" || word == "endblock" {
+                p.depth = p.depth - 1
+                return word
+            }
+            parse_tag(mut p, word, mut out)?
+        } else {
+            p.at = p.after
+        }
+        from = p.at
+    }
+    if from < p.src.len() { out.push(Node.Text { s: p.src[from..].clone() }) }
+    p.at = p.src.len()
+    p.depth = p.depth - 1
+    ""
+}
+
+/// Checks that nothing is left in the tag, and steps over it.
+priv fn end_tag(mut p: Parser) fails { SiteError } {
+    p.space()
+    if p.at < p.lim { p.oops("I didn't expect `${p.src[p.at..p.lim].trim()}` here")? }
+    p.at = p.after
+}
+
+priv fn need_close(mut p: Parser, got: str, want: str, opened: u64) fails { SiteError } {
+    if got == want { return }
+    let msg = if got.is_empty() { "{% $want %} is missing" } else { "expected {% $want %}, found {% $got %}" }
+    fail SiteError { file: p.file.clone(), line: opened, msg }
+}
+
+priv fn parse_tag(mut p: Parser, word: str, mut out: Vec<Node>) fails { SiteError } {
+    let line = p.line()
+    if word == "if" {
+        let arms: Vec<Arm> = []
+        let other: Vec<Node> = []
+        let cond = parse_expr(mut p, 0)?
+        end_tag(mut p)?
+        while true {
+            let body: Vec<Node> = []
+            let stop = parse_nodes(mut p, mut body)?
+            arms.push(Arm { cond, body })
+            if stop == "elif" {
+                cond = parse_expr(mut p, 0)?
+                end_tag(mut p)?
+                continue
+            }
+            if stop == "else" {
+                end_tag(mut p)?
+                stop = parse_nodes(mut p, mut other)?
+            }
+            need_close(mut p, stop, "endif", line)?
+            break
+        }
+        end_tag(mut p)?
+        out.push(Node.If { arms, other })
+    } else if word == "for" {
+        let key = ""
+        let name = p.name("a name for each item")?
+        if p.eat(",") {
+            key = name
+            name = p.name("a name for each value")?
+        }
+        if p.word() != "in" { p.oops("write this as {% for item in list %}")? }
+        let over = parse_expr(mut p, 0)?
+        end_tag(mut p)?
+        let body: Vec<Node> = []
+        let other: Vec<Node> = []
+        let stop = parse_nodes(mut p, mut body)?
+        if stop == "else" {
+            end_tag(mut p)?
+            stop = parse_nodes(mut p, mut other)?
+        }
+        need_close(mut p, stop, "endfor", line)?
+        end_tag(mut p)?
+        out.push(Node.For { key, name, over, body, other, line })
+    } else if word == "set" {
+        let name = p.name("a name")?
+        if !p.eat("=") { p.oops("write this as {% set name = value %}")? }
+        let e = parse_expr(mut p, 0)?
+        end_tag(mut p)?
+        out.push(Node.Set { name, e })
+    } else if word == "include" {
+        let name = p.quoted()?
+        end_tag(mut p)?
+        out.push(Node.Include { name, line })
+    } else if word == "extends" {
+        p.parent = p.quoted()?
+        end_tag(mut p)?
+    } else if word == "block" {
+        let name = p.name("a name for the block")?
+        end_tag(mut p)?
+        let body: Vec<Node> = []
+        let stop = parse_nodes(mut p, mut body)?
+        need_close(mut p, stop, "endblock", line)?
+        let _ = p.word()
+        end_tag(mut p)?
+        for b in p.blocks { if b.name == name { p.oops("there are two blocks called `$name`")? } }
+        p.blocks.push(BlockDef { name: name.clone(), body })
+        out.push(Node.Block { name })
+    } else {
+        p.oops("I don't know the tag {% $word %}")?
+    }
+}
+
+priv fn Parser.space(mut p: Parser) {
+    while p.at < p.lim && std.text.is_ascii_space(p.src.byte(p.at)) { p.at = p.at + 1 }
+}
+
+/// The next word, or "" if something else comes next.
+priv fn Parser.word(mut p: Parser) -> str {
+    p.space()
+    let from = p.at
+    while p.at < p.lim && is_name(p.src.byte(p.at)) { p.at = p.at + 1 }
+    p.src[from..p.at].clone()
+}
+
+priv fn Parser.name(mut p: Parser, what: str) -> str fails { SiteError } {
+    let w = p.word()
+    if w.is_empty() || std.text.is_ascii_digit(w.byte(0)) { p.oops("expected $what")? }
+    w
+}
+
+priv fn Parser.eat(mut p: Parser, s: str) -> bool {
+    p.space()
+    if p.at + s.len() <= p.lim && std.text.matches_at(p.src, p.at, s) {
+        p.at = p.at + s.len()
+        true
+    } else { false }
+}
+
+/// Eats `s` only when it stands as a whole word.
+priv fn Parser.eat_word(mut p: Parser, s: str) -> bool {
+    let was = p.at
+    if p.word() == s { return true }
+    p.at = was
+    false
+}
+
+priv fn Parser.quoted(mut p: Parser) -> str fails { SiteError } {
+    p.space()
+    let q: u8 = if p.at < p.lim { p.src.byte(p.at) } else { 0 }
+    if q != '"' && q != '\'' { p.oops("expected a name in quotes")? }
+    p.at = p.at + 1
+    let out = ""
+    let from = p.at
+    while p.at < p.lim && p.src.byte(p.at) != q {
+        if p.src.byte(p.at) == '\\' && p.at + 1 < p.lim {
+            out.push(p.src[from..p.at])
+            let c = p.src.byte(p.at + 1)
+            if c == 'n' { out.push("\n") } else if c == 't' { out.push("\t") }
+            from = if c == 'n' || c == 't' { p.at + 2 } else { p.at + 1 }
+            p.at = p.at + 2
+            continue
+        }
+        p.at = p.at + 1
+    }
+    if p.at >= p.lim { p.oops("this text is missing its closing quote")? }
+    out.push(p.src[from..p.at])
+    p.at = p.at + 1
+    out
+}
+
+/// Reads an expression whose operators all bind at least as tightly as `level`:
+/// 0 or, 1 and, 2 not, 3 comparisons, 4 `~ + -`, 5 `* / %`, 6 a single value.
+priv fn parse_expr(mut p: Parser, level: u64) -> Expr fails { SiteError } {
+    p.depth = p.depth + 1
+    if p.depth > 200 { p.oops("this expression is nested too deeply")? }
+    let e = parse_level(mut p, level)?
+    p.depth = p.depth - 1
+    e
+}
+
+priv fn parse_level(mut p: Parser, level: u64) -> Expr fails { SiteError } {
+    let line = p.line()
+    if level == 6 { return parse_value(mut p)? }
+    if level == 2 {
+        if p.eat_word("not") {
+            let x = parse_expr(mut p, 2)?
+            return Expr.Unary { op: .Not, x: Box.new(move x), line }
+        }
+        return parse_expr(mut p, 3)?
+    }
+    let a = parse_expr(mut p, level + 1)?
+    while true {
+        let op: Option<Op> = .None
+        if level == 0 { if p.eat_word("or") { op = .Some(.Or) } }
+        else if level == 1 { if p.eat_word("and") { op = .Some(.And) } }
+        else if level == 3 {
+            if p.eat("==") { op = .Some(.Eq) }
+            else if p.eat("!=") { op = .Some(.Ne) }
+            else if p.eat("<=") { op = .Some(.Le) }
+            else if p.eat(">=") { op = .Some(.Ge) }
+            else if p.eat("<") { op = .Some(.Lt) }
+            else if p.eat(">") { op = .Some(.Gt) }
+            else if p.eat_word("in") { op = .Some(.In) }
+            else if p.eat_word("not") {
+                if !p.eat_word("in") { p.oops("expected `in` after `not`")? }
+                op = .Some(.NotIn)
+            }
+        }
+        else if level == 4 {
+            if p.eat("~") { op = .Some(.Join) }
+            else if p.eat("+") { op = .Some(.Add) }
+            else if p.eat("-") { op = .Some(.Sub) }
+        }
+        else if level == 5 {
+            if p.eat("*") { op = .Some(.Mul) }
+            else if p.eat("/") { op = .Some(.Div) }
+            else if p.eat("%") { op = .Some(.Rem) }
+        }
+        let .Some(o) = op else { break }
+        let b = parse_expr(mut p, level + 1)?
+        a = Expr.Binary { op: o, a: Box.new(move a), b: Box.new(move b), line }
+    }
+    a
+}
+
+priv fn parse_value(mut p: Parser) -> Expr fails { SiteError } {
+    p.space()
+    let line = p.line()
+    if p.at >= p.lim { p.oops("something is missing at the end of this tag")? }
+    let b = p.src.byte(p.at)
+    let e: Expr = if b == '(' {
+        p.at = p.at + 1
+        let inner = parse_expr(mut p, 0)?
+        if !p.eat(")") { p.oops("a `)` is missing")? }
+        inner
+    } else if b == '[' {
+        p.at = p.at + 1
+        Expr.Items { items: parse_args(mut p, "]")? }
+    } else if b == '-' {
+        p.at = p.at + 1
+        let x = parse_value(mut p)?
+        return Expr.Unary { op: .Neg, x: Box.new(move x), line }
+    } else if b == '"' || b == '\'' {
+        Expr.Lit { v: Val.Str { v: p.quoted()? } }
+    } else if std.text.is_ascii_digit(b) {
+        parse_number(mut p)?
+    } else if is_name(b) {
+        let w = p.word()
+        if w == "true" { Expr.Lit { v: Val.Bool { v: true } } }
+        else if w == "false" { Expr.Lit { v: Val.Bool { v: false } } }
+        else if w == "none" { Expr.Lit { v: Val.Nil } }
+        else { Expr.Var { name: w, line } }
+    } else {
+        p.oops("I don't understand `${p.src[p.at..p.lim].trim()}`")?
+        Expr.Lit { v: Val.Nil }
+    }
+    while true {
+        p.space()
+        if p.eat(".") {
+            let name = p.word()
+            if name.is_empty() { p.oops("a name is missing after `.`")? }
+            e = Expr.Attr { base: Box.new(move e), name }
+        } else if p.eat("[") {
+            let key = parse_expr(mut p, 0)?
+            if !p.eat("]") { p.oops("a `]` is missing")? }
+            e = Expr.Index { base: Box.new(move e), key: Box.new(move key) }
+        } else if p.eat("|") {
+            let name = p.name("a filter after `|`")?
+            let args: Vec<Expr> = if p.eat("(") { parse_args(mut p, ")")? } else { [] }
+            e = Expr.Filter { x: Box.new(move e), name, args, line }
+        } else { break }
+    }
+    e
+}
+
+priv fn parse_args(mut p: Parser, close: str) -> Vec<Expr> fails { SiteError } {
+    let out: Vec<Expr> = []
+    if p.eat(close) { return out }
+    while true {
+        out.push(parse_expr(mut p, 0)?)
+        if p.eat(close) { return out }
+        if !p.eat(",") { p.oops("a `$close` is missing")? }
+        if p.eat(close) { return out }
+    }
+    out
+}
+
+priv fn parse_number(mut p: Parser) -> Expr fails { SiteError } {
+    let from = p.at
+    let real = false
+    while p.at < p.lim {
+        let b = p.src.byte(p.at)
+        if b == '.' && !real && p.at + 1 < p.lim && std.text.is_ascii_digit(p.src.byte(p.at + 1)) { real = true }
+        else if !std.text.is_ascii_digit(b) { break }
+        p.at = p.at + 1
+    }
+    let s = p.src[from..p.at].clone()
+    if real { return Expr.Lit { v: Val.Float { v: std.num.parse_f64(s) ?? 0.0 } } }
+    let n: Option<i64> = try std.num.parse_i64(s)
+    if n is .None { p.oops("the number $s is too big")? }
+    Expr.Lit { v: Val.Int { v: n ?? 0 } }
+}

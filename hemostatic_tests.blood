@@ -1,0 +1,202 @@
+namespace hemostatic
+
+priv fn show(src: str) -> str fails { SiteError } {
+    let eng = Engine { templates: Map.new(), pages: [], globals: [], origin: "https://a.b", base: "/sub" }
+    eng.templates.insert("t", parse_template("templates/t", src)?)
+    eng.pages.push(Val.Dict { fields: [field("title", text("One")), field("year", Val.Int { v: 2024 })] })
+    eng.pages.push(Val.Dict { fields: [field("title", text("Two")), field("year", Val.Int { v: 2023 })] })
+    eng.pages.push(Val.Dict { fields: [field("title", text("Three")), field("year", Val.Int { v: 2024 })] })
+    render(eng, "t", [
+        field("name", text("<b> & 'c'")),
+        field("html", Val.Html { v: "<i>x</i>" }),
+        field("nums", Val.List { items: [Val.Int { v: 3 }, Val.Int { v: 10 }, Val.Int { v: 2 }] }),
+        field("pages", Val.List { items: [Val.Page { id: 0 }, Val.Page { id: 1 }, Val.Page { id: 2 }] }),
+        field("t", Val.Dict { fields: [field("a", text("1")), field("b", text("2"))] }),
+    ])?
+}
+
+priv fn problem(src: str) -> str {
+    try { let _ = show(src)?; "no problem" } catch { SiteError { file, line, msg } => SiteError { file, line, msg }.format() }
+}
+
+test "text is escaped unless it is already HTML" {
+    assert show("{{ name }}{{ html }}{{ name | safe }}")? == "&lt;b&gt; &amp; &#39;c&#39;<i>x</i><b> & 'c'"
+    assert show("{{ html ~ name }}")? == "<i>x</i>&lt;b&gt; &amp; &#39;c&#39;"
+}
+
+test "a tag alone on its line leaves no blank line" {
+    assert show("a\n  {% if true %}\n  b\n  {% endif %}\nc\n")? == "a\n  b\nc\n"
+    assert show("a {%- if true %} b {% endif -%}  c")? == "a b c"
+    assert show("a\n{# note }} #}\nb")? == "a\nb"
+}
+
+test "conditions, operators and precedence" {
+    assert show("{{ 1 + 2 * 3 }} {{ (1 + 2) * 3 }} {{ 7 % 4 }} {{ 7 / 2 }} {{ -2 + 3 }}")? == "7 9 3 3.5 1"
+    assert show("{% if not 1 == 2 and 2 in nums or missing_is_not_read %}y{% endif %}")? == "y"
+    assert show("{% if 5 in nums %}a{% elif 'b' in t %}b{% else %}c{% endif %}")? == "b"
+    assert show("{{ 'a' ~ 1 }}{{ nums[0] }}{{ nums[-1] }}{{ t['b'] }}[{{ t.nope }}]")? == "a1322[]"
+}
+
+test "loops" {
+    assert show("{% for n in nums | sort %}{{ loop.index }}:{{ n }}{% if not loop.last %},{% endif %}{% endfor %}")? == "1:2,2:3,3:10"
+    assert show("{% for k, v in t %}{{ k }}{{ v }}{% endfor %}{% for x in [] %}{% else %}none{% endfor %}")? == "a1b2none"
+}
+
+test "list filters" {
+    assert show("{% for g in pages | group_by('year') %}{{ g.name }}={% for p in g.items %}{{ p.title }};{% endfor %}{% endfor %}")? == "2024=One;Three;2023=Two;"
+    assert show("{% for p in pages | where('year', 2024) | reverse %}{{ p.title }} {% endfor %}")? == "Three One "
+    assert show("{{ (pages | first).title }}{{ pages | length }}{{ nums | limit(2) | join(', ') }}")? == "One33, 10"
+}
+
+test "text filters" {
+    assert show("{{ '2026-01-05' | date('%-d %B %Y') }}|{{ 'Å b, c!' | slugify }}|{{ nope | default('d') }}")? == "5 January 2026|å-b-c|d"
+    assert show("{{ '/x' | url }} {{ '/x' | absolute_url }} {{ 'https://z' | url }}")? == "/sub/x https://a.b/sub/x https://z"
+    assert show("{{ 'one two three' | truncate(9) }}|{{ '*a* [b](c)' | inline_markdown }}")? == "one two…|<em>a</em> <a href=\"c\">b</a>"
+    assert show("{{ t | json }}{{ '</script>' | json }}")? == "{\"a\":\"1\",\"b\":\"2\"}\"\\u003c/script>\""
+}
+
+test "mistakes name the file and line" {
+    assert problem("a\nb {{ nope }}") == "templates/t:2: I don't know the name `nope`"
+    assert problem("\n{% if 1 %}\n") == "templates/t:2: {% endif %} is missing"
+    assert problem("{% for n in nums %}{% endif %}") == "templates/t:1: expected {% endfor %}, found {% endif %}"
+    assert problem("{{ name | shout }}") == "templates/t:1: I don't know the filter `shout`"
+    assert problem("{{ nums }}") == "templates/t:1: this is a list, which can't be printed"
+    assert problem("{{ 1 / 0 }}") == "templates/t:1: this divides by zero"
+    assert problem("{{ name") == "templates/t:1: this tag is never closed with }}"
+    assert problem("{% endif %}") == "templates/t:1: {% endif %} has nothing to close here"
+    assert problem("{% include 't' %}") == "templates/t: templates include each other without end"
+    assert problem("{% extends 't' %}") == "templates/t: `t` extends itself"
+}
+
+test "front matter" {
+    let a = split_front("f", "+++\ntitle = \"T\"\nwhen = 2026-01-02\n+++\nbody\n")?
+    assert str_of(a.fields, "title") == .Some("T")
+    assert str_of(a.fields, "when") == .Some("2026-01-02")
+    assert a.body == "body\n"
+    let b = split_front("f", "---\r\ntitle: T\r\ntags: [x, y]\r\n---\r\nbody")?
+    assert str_of(b.fields, "title") == .Some("T")
+    assert b.body == "body"
+    assert split_front("f", "no front matter")?.body == "no front matter"
+    assert split_front("f", "+++\n+++\nx")?.body == "x"
+    assert split_front("f", "---\na: 1\n---")?.body == ""
+    let e = try { let _ = split_front("f", "+++\na = 1\nb = = 2\n+++\n")?; 0u64 } catch { SiteError { line, .. } => line }
+    assert e == 3
+}
+
+test "code is coloured and escaped" {
+    let out = finish_html(markdown_block("```rust\nlet a = \"<b>\"; // hi\n```\n"), true, { _ => "" })
+    assert out.contains("<span class=\"hl-keyword\">let</span>")
+    assert out.contains("<span class=\"hl-string\">&quot;&lt;b&gt;&quot;</span>")
+    assert strip_tags(out).trim() == "let a = &quot;&lt;b&gt;&quot;; // hi"
+}
+
+priv fn put(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, body)?
+}
+
+priv fn small_site() needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("/s/hemostatic.toml", "title = \"S & T\"\nbase_url = \"https://a.b/sub/\"\nauthor = \"N\"\n")?
+    put("/s/templates/base.html", "<title>{{ page.title }}</title>{% block main %}base{% endblock %}")?
+    put("/s/templates/page.html", "{% extends \"base.html\" %}{% block main %}{{ page.content }}{% if page.next %}>{{ page.next.title }}{% endif %}{% endblock %}")?
+    put("/s/templates/index.html", "{% for p in site.sections.blog %}{{ p.url }} {% endfor %}{% for t in site.tags %}#{{ t.name }}{% endfor %}{{ data.x.n }}")?
+    put("/s/templates/tag.html", "{{ tag.name }}:{% for p in tag.pages %}{{ p.title }}{% endfor %}")?
+    put("/s/data/x.toml", "n = 5\n")?
+    put("/s/content/index.md", "hi")?
+    put("/s/content/blog/2026-01-02-new.md", "+++\ntitle = \"New\"\ntags = [\"Big One\"]\n+++\n[old](old.md#a) ![p](p.png)")?
+    put("/s/content/blog/old.md", "+++\ntitle = \"Old\"\ndate = 2025-01-02T10:00:00+02:00\n+++\n# A\n")?
+    put("/s/content/blog/wip.md", "+++\ntitle = \"Wip\"\ndraft = true\n+++\n")?
+    put("/s/content/blog/p.png", "png")?
+    put("/s/static/robots.txt", "r")?
+}
+
+priv fn text_at(s: Site, path: str) -> str {
+    for o in s.outputs { if o.path == path && o.payload is .Text { s: t } { return t.clone() } }
+    "missing"
+}
+
+test "a whole site" {
+    provide { std.sys.MemFs } {
+        small_site()?
+        let s = load_site(Options { root: "/s" })?
+        assert text_at(s, "index.html") == "/sub/blog/new/ /sub/blog/old/ #Big One5"
+        assert text_at(s, "blog/new/index.html").contains("<a href=\"/sub/blog/old/#a\">old</a>")
+        assert text_at(s, "blog/new/index.html").contains("src=\"/sub/blog/p.png\"")
+        assert text_at(s, "blog/new/index.html").contains(">Old")
+        assert text_at(s, "tags/big-one/index.html") == "Big One:New"
+        assert text_at(s, "feed.xml").contains("<title>S &amp; T</title>")
+        assert text_at(s, "feed.xml").contains("<published>2025-01-02T10:00:00+02:00</published>")
+        assert text_at(s, "sitemap.xml").contains("<loc>https://a.b/sub/blog/new/</loc><lastmod>2026-01-02</lastmod>")
+        assert text_at(s, "blog/wip/index.html") == "missing"
+        assert s.drafts_left_out == 1
+        assert load_site(Options { root: "/s", drafts: true })?.pages == 4
+    }
+}
+
+test "building removes only what an earlier build made" {
+    provide { std.sys.MemFs } {
+        small_site()?
+        let w = write_site(load_site(Options { root: "/s" })?, "/s")?
+        assert w.changed == 8 && w.removed == 0
+        assert std.sys.Fs.read_text("/s/public/blog/p.png")? == "png"
+        std.sys.Fs.remove("/s/static/robots.txt")?
+        let again = write_site(load_site(Options { root: "/s" })?, "/s")?
+        assert again.changed == 0 && again.removed == 1
+        // A folder that was there first is never tidied.
+        put("/s/mine/keep.txt", "k")?
+        put("/s/hemostatic.toml", "output = \"mine\"\n")?
+        assert write_site(load_site(Options { root: "/s" })?, "/s")?.removed == 0
+        assert std.sys.Fs.exists("/s/mine/keep.txt")?
+        put("/s/hemostatic.toml", "output = \"..\"\n")?
+        put("/other.txt", "k")?
+        assert write_site(load_site(Options { root: "/s" })?, "/s")?.removed == 0
+        assert std.sys.Fs.exists("/other.txt")? && std.sys.Fs.exists("/index.html")? && !std.sys.Fs.exists("/.hemostatic")?
+    }
+}
+
+priv fn site_problem() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { let _ = load_site(Options { root: "/s" })?; "no problem" } catch {
+        SiteError { file, line, msg } => SiteError { file, line, msg }.format(),
+        _ => ?,
+    }
+}
+
+test "two sources for one file, and unsafe output folders, are refused" {
+    provide { std.sys.MemFs } {
+        small_site()?
+        put("/s/static/Index.html", "x")?
+        assert site_problem()?.contains("two parts of the site")
+        for bad in ["content", "static/x", ".", "a/.."] {
+            put("/s/hemostatic.toml", "output = \"$bad\"\n")?
+            assert site_problem()?.starts_with("hemostatic.toml: output can't be")
+        }
+    }
+}
+
+test "broken links are found" {
+    provide { std.sys.MemFs } {
+        small_site()?
+        put("/s/content/blog/links.md", "[a](/sub/blog/old/) [b](/nope) [c](../old/#a) [d](../old/#zz) [e](https://x.y/) [f](/sub/robots.txt?v=1) [g](../gone/) <a href='mailto:x'>h</a>")?
+        let s = load_site(Options { root: "/s" })?
+        let bad = broken_links(s, "/s", s.base, s.origin)?
+        assert std.text.join(bad, "|") == "blog/links/index.html: /nope|blog/links/index.html: ../old/#zz|blog/links/index.html: ../gone/"
+    }
+}
+
+test "the preview serves pages, reloads them, and reports mistakes" {
+    provide { std.sys.MemFs, Preview.Memory, App.Preview, std.sys.Stdio.Null } {
+        small_site()?
+        let opts = Options { root: "/s", drafts: true, base_url: .Some("http://localhost:4000") }
+        refresh(opts)
+        assert http.call(.Get, "/blog/new/").status == 200
+        assert http.call(.Get, "/blog/new").status == 301
+        assert http.call(.Get, "/robots.txt").status == 200
+        assert http.call(.Get, "/nope").status == 404
+        assert http.call(.Get, "/../s/hemostatic.toml").status == 404
+        assert http.call(.Get, "/%2e%2e/s/hemostatic.toml").status == 404
+        put("/s/content/index.md", "+++\nbad\n+++\n")?
+        refresh(opts)
+        assert http.call(.Get, "/").status == 500
+        assert http.call(.Get, "/_hemo/version").header("Cache-Control") == .Some("no-store")
+    }
+}
