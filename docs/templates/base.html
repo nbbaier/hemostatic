@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  {% set home = page.url == "/" | url %}
+  {% set about = page.description | default(site.description) %}
+  <title>{% if home %}hemostatic: a static site generator for Blood projects{% else %}{{ page.title }} · hemostatic{% endif %}</title>
+  <meta name="description" content="{{ about }}">
+  <meta name="theme-color" content="#090909">
+  <meta property="og:title" content="{% if home %}hemostatic{% else %}{{ page.title }} · hemostatic{% endif %}">
+  <meta property="og:description" content="{{ about }}">
+  <meta property="og:url" content="{{ page.permalink }}">
+  <meta property="og:type" content="website">
+  <link rel="canonical" href="{{ page.permalink }}">
+  <link rel="icon" href="{{ "/favicon.svg" | url }}" type="image/svg+xml">
+  <link rel="preload" href="{{ "/fonts/openmono-kinky-400.woff2" | url }}" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="{{ "/style.css" | url }}">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to the text</a>
+  {# Roughens the edges of the logo and the red labels, like ink. From bloodpkgs.org (MIT). #}
+  <svg class="filters" aria-hidden="true">
+    <filter id="ink" x="-6%" y="-6%" width="112%" height="112%" color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency="0.025 0.0325" numOctaves="2" seed="3" result="noise"/>
+      <feDisplacementMap in="SourceGraphic" in2="noise" scale="1.9" xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+    <filter id="stamp" x="-12%" y="-25%" width="124%" height="150%" color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency="0.055 0.085" numOctaves="2" seed="7" result="noise"/>
+      <feDisplacementMap in="SourceGraphic" in2="noise" scale="3.4" xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+    <symbol id="drop" viewBox="7 2 18 26">
+      <path fill="currentColor" d="M16 2c2.9 4 5.4 7.300 7 10.400H9C10.600 9.300 13.100 6 16 2zM7.700 15.600h16.600c.5 1.100.7 2.200.7 3.400a9 9 0 0 1-18 0c0-1.200.2-2.300.7-3.400z"/>
+    </symbol>
+    <symbol id="out" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5">
+      <path d="M2.250 9.750 9.500 2.500M4.250 2.250h5.500v5.500"/>
+    </symbol>
+  </svg>
+  {% block body %}
+  {% endblock %}
+  <footer>
+    <p>MIT license. This site is <a href="{{ site.repo }}/tree/main/docs">built with hemostatic</a>, and its look follows <a href="https://bloodpkgs.org/">bloodpkgs.org</a>. Not part of the Blood project.</p>
+  </footer>
+</body>
+</html>

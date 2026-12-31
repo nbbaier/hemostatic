@@ -1,0 +1,7 @@
+title = "hemostatic"
+description = "A static site generator for Blood projects: Markdown, data files and templates in, plain HTML out."
+# The deploy passes the real address with --base-url, so moving to another domain needs no change here.
+base_url = "https://nbbaier.github.io/hemostatic"
+output = "public"
+feed = false
+repo = "https://github.com/nbbaier/hemostatic"

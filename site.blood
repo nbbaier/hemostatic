@@ -8,7 +8,7 @@ pub struct Output { path: str, payload: Payload }
 pub struct Options {
     root: str = ".",
     drafts: bool = false,
-    /// Used by `hemo serve` in place of the site's own `base_url`.
+    /// Used in place of the site's own `base_url`: by `hemo serve`, and by `hemo build --base-url`.
     base_url: Option<str> = .None,
 }
 
@@ -67,7 +67,7 @@ pub fn load_site(opts: Options) -> Site needs { std.sys.Fs } fails { std.sys.IoE
     let base_url = opts.base_url.clone() ?? (str_of(conf, "base_url") ?? "")
     while base_url.ends_with("/") { base_url = base_url[..base_url.len() - 1].clone() }
     if base_url.len() > 0 && !base_url.starts_with("http://") && !base_url.starts_with("https://") {
-        fail SiteError { file: conf_name, msg: "base_url must start with https:// or http://" }
+        fail SiteError { file: conf_name, msg: "the base URL must start with https:// or http://" }
     }
     let host_from: u64 = if base_url.starts_with("https://") { 8 } else if base_url.is_empty() { 0 } else { 7 }
     let slash = std.text.find_byte_in(base_url, host_from, base_url.len(), '/')

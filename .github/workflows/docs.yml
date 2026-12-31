@@ -1,0 +1,46 @@
+# Builds the site in docs/ with the hemo in this repository, and publishes it.
+# It needs Settings > Pages > Source set to "GitHub Actions".
+name: docs
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: # Adds a "Run workflow" button. Use it after changing the site's domain.
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    env:
+      BLOOD_VERSION: 0.0.28 # The same as in package.blood.
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Blood
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/blood.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          sh "$RUNNER_TEMP/blood.sh"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Install hemo
+        run: |
+          ./install.sh "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - uses: actions/configure-pages@v6
+        id: pages
+      - name: Build the site
+        env:
+          BASE_URL: ${{ steps.pages.outputs.base_url }}
+        run: |
+          hemo check docs
+          hemo build docs --base-url "$BASE_URL"
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: docs/public
+      - uses: actions/deploy-pages@v5
+        id: deploy

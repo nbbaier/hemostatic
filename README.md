@@ -6,6 +6,8 @@ templates into a folder of plain HTML. The command is `hemo`.
 It's one program with no runtime to install. A 2,000-page test site builds in 0.7 seconds from scratch, and in
 0.1 seconds when nothing has changed (measured on Linux).
 
+The [documentation](https://nbbaier.github.io/hemostatic/) is itself built with hemostatic, from [`docs/`](docs).
+
 ## Install
 
 You need Blood; this repository pins version 0.0.28, which `blood` offers to download.
@@ -24,7 +26,8 @@ hemo build my-site      # write the finished site to my-site/public
 hemo check my-site      # list links inside the site that lead nowhere
 ```
 
-`serve` includes drafts and writes nothing to disk. `build` leaves drafts out unless you pass `--drafts`.
+`serve` includes drafts and writes nothing to disk. `build` leaves drafts out unless you pass `--drafts`, and
+`--base-url URL` stands in for the `base_url` in the settings.
 
 ## A site
 

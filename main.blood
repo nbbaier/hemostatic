@@ -16,6 +16,8 @@ pub enum Cmd {
         dir: str,
         @cli.Command(long: "drafts", help: "Include pages marked draft = true")
         drafts: bool,
+        @cli.Command(long: "base-url", help: "The site's address, in place of base_url in its settings", default: "", value_name: "URL")
+        base_url: str,
     },
     @cli.Command(help: "Preview the site, rebuilding and reloading it as you edit")
     Serve {
@@ -42,9 +44,9 @@ priv fn run(cmd: Cmd) -> u8 needs { http.App, Preview, std.sys.Fs, std.sys.Stdio
             std.sys.Stdio.eprintln("started a site in $dir (next: hemo serve $dir)")
             0
         },
-        .Build { dir, drafts } => {
+        .Build { dir, drafts, base_url } => {
             let start = std.sys.Clock.now()
-            let site = load_site(Options { root: dir.clone(), drafts })?
+            let site = load_site(Options { root: dir.clone(), drafts, base_url: if base_url.is_empty() { .None } else { .Some(base_url.clone()) } })?
             let w = write_site(site, dir)?
             let ms = (std.sys.Clock.now() - start) / 1000000
             let line = "${count(site.pages, "page")} into ${site.out_dir}: ${count(w.changed, "file")} written, ${w.same} unchanged"

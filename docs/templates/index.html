@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block body %}
+<header class="hero">
+  <h1 class="logo"><svg aria-hidden="true" viewBox="0 0 18 26"><use href="#drop"/></svg><span>hemostatic</span></h1>
+  <p>a <mark>static site generator</mark> for <mark>Blood projects</mark>.<br>Markdown, data and templates in. plain HTML out.</p>
+  <pre class="box install"><code><i>git clone</i> {{ site.repo }}
+<i>cd</i> hemostatic
+./install.sh</code></pre>
+  <p class="links">
+    <a href="{{ "/docs/start/" | url }}">Get started</a>
+    <a href="{{ "/docs/blood-projects/" | url }}">Document a Blood project</a>
+    <a href="{{ site.repo }}">GitHub <svg aria-hidden="true"><use href="#out"/></svg></a>
+  </p>
+</header>
+<main id="main">
+  {% for s in site.sections.home %}
+  <section>
+    <div>
+      <h2>{{ s.title }}</h2>
+      <p>{{ s.description }}</p>
+    </div>
+    <div class="prose">
+{{ s.content }}
+    </div>
+  </section>
+  {% endfor %}
+  <section>
+    <div>
+      <h2>Documentation</h2>
+      <p>every page, in reading order.</p>
+    </div>
+    <dl class="contents">
+      {% for p in site.sections.docs %}
+      <dt><a href="{{ p.url }}">{{ p.title }}</a></dt>
+      <dd>{{ p.description }}</dd>
+      {% endfor %}
+    </dl>
+  </section>
+</main>
+{% endblock %}
