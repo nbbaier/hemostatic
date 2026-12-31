@@ -38,7 +38,7 @@ jobs:
           BASE_URL: ${{ steps.pages.outputs.base_url }}
         run: |
           hemo check docs
-          hemo build docs --base-url "$BASE_URL"
+          hemo build docs --base-url "${BASE_URL/#http:/https:}"
       - uses: actions/upload-pages-artifact@v5
         with:
           path: docs/public

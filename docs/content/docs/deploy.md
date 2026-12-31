@@ -46,9 +46,11 @@ jobs:
       - uses: actions/configure-pages@v6
         id: pages
       - name: Build the site
+        env:
+          BASE_URL: ${{ steps.pages.outputs.base_url }}
         run: |
           hemo check docs
-          hemo build docs --base-url "${{ steps.pages.outputs.base_url }}"
+          hemo build docs --base-url "${BASE_URL/#http:/https:}"
       - uses: actions/upload-pages-artifact@v5
         with:
           path: docs/public
@@ -58,4 +60,4 @@ jobs:
 
 Then open your repository's **Settings → Pages**, and under **Source** choose **GitHub Actions**. That's needed once.
 
-`configure-pages` knows the site's address, and `--base-url` passes it on. If you change the domain later, run the workflow again, and every link follows.
+`configure-pages` knows the site's address, and `--base-url` passes it on, always as `https`. If you change the domain later, run the workflow again, and every link follows.
