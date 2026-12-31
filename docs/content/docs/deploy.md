@@ -24,11 +24,8 @@ permissions:
 concurrency:
   group: pages
 jobs:
-  deploy:
+  build:
     runs-on: ubuntu-24.04
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
     env:
       BLOOD_VERSION: 0.0.28 # The version hemostatic is pinned to.
     steps:
@@ -54,6 +51,13 @@ jobs:
       - uses: actions/upload-pages-artifact@v5
         with:
           path: docs/public
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
       - uses: actions/deploy-pages@v5
         id: deploy
 ```
